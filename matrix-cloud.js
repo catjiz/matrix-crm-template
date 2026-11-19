@@ -15,6 +15,30 @@
   var _writing = false;
   var _lastWriteAt = 0;
   var _saveTimer = null;
+  // Save confirmation (issue #148). whenSaved() resolves once a save that started after the call is
+  // written, and rejects when that save fails, conflicts or times out. Used by the board drag of a SKU.
+  var _saveSeq = 0;
+  var _waiters = [];
+  var WAIT_MS = 20000;
+  function settleWaiters(seq, err) {
+    _waiters = _waiters.filter(function (w) {
+      if (w.minSeq > seq) return true;
+      clearTimeout(w.t);
+      if (err) w.reject(err); else w.resolve({ saved: true });
+      return false;
+    });
+  }
+  function whenSaved() {
+    if (!_ready || !_docRef || !_currentUser) return Promise.resolve({ saved: false, local: true });
+    return new Promise(function (resolve, reject) {
+      var w = { minSeq: _saveSeq + 1, resolve: resolve, reject: reject };
+      w.t = setTimeout(function () {
+        _waiters = _waiters.filter(function (x) { return x !== w; });
+        reject(new Error('Save timed out'));
+      }, WAIT_MS);
+      _waiters.push(w);
+    });
+  }
   var _currentUser = null;
   var _gateEl = null;
   var _statusEl = null;
@@ -26,7 +50,7 @@
   // user, so the gate keeps showing this until the next sign-in attempt.
   var _refusal = '';
 
-  var SECTION_KEYS = ['quotes', 'cold-leads', 'inbound', 'customers', 'tasks', 'pp-tooling'];
+  var SECTION_KEYS = ['quotes', 'cold-leads', 'inbound', 'customers', 'tasks', 'pp-tooling', 'chat', 'events'];
 
   function allowlist() {
     var list = window.MATRIX_ALLOWLIST;
@@ -260,7 +284,8 @@
     var sm = SM();
     if (!_split || !_split.base) return;
     var d = sm.recordDiff(_split.base, state, _split.baseConfigJson);
-    if (!d.writes.length && !d.deletes.length && !d.config) return;
+    if (!d.writes.length && !d.deletes.length && !d.config) { settleWaiters(Infinity); return; }
+    var seq = ++_saveSeq;
     var at = new Date().toISOString(), by = (_currentUser && _currentUser.email) || '';
     var cfgPatch = { updatedAt: at, updatedBy: by, recordsUpdatedAt: at };
     if (d.config) cfgPatch.state = d.configState;
@@ -316,13 +341,17 @@
         var lists = docLists(_split.docs);
         _split.base = sm.splitBase(lists); _split.baseConfigJson = sm.canonicalJson(_split.config);
         notifyConflict({ state: sm.joinState(_split.config, lists), updatedAt: _split.updatedAt });
+        settleWaiters(seq, new Error('The cloud copy changed first'));
         return;
       }
       _split.base = d.base;
       if (d.config) _split.baseConfigJson = d.configJson;
       _split.updatedAt = at;
+      settleWaiters(seq);
+      scheduleMirror();
     }).catch(function (err) {
       _writing = false;
+      settleWaiters(seq, err || new Error('Save failed'));
       if (_split) _split.inflight = null;
       console.warn('MatrixCloud split save failed', err);
       if (typeof _api.onCloudSaveError === 'function') _api.onCloudSaveError(err);
@@ -389,6 +418,7 @@
         } finally {
           _applying = false;
         }
+        scheduleMirror();
       },
       function (err) {
         console.warn('MatrixCloud onSnapshot error', err);
@@ -671,7 +701,10 @@
     inviteUser: function (fields) {
       needDb();
       var email = String(fields.email || '').trim().toLowerCase();
-      var roles = fields.role === 'admin' ? ['admin'] : ['member'];
+      // Team page (issue #156): role is admin | staff | production | viewer; a new person defaults to viewer.
+      // The older 'member' value (no role field) keeps full CRM access, as before.
+      var team = fields.role === 'member' ? null : SM().teamUserFields(fields.role);
+      var roles = team ? team.roles : ['member'];
       var grants = sectionsArrayToMap(sectionsMapToArray(fields.sectionGrants || {}));
       var ref = _db.collection('users').doc(email);
       return ref.get().then(function (snap) {
@@ -681,10 +714,35 @@
           email: email, uid: '', displayName: String(fields.displayName || '').trim(), title: '', phone: '', photoURL: '',
           roles: roles, sectionGrants: grants, status: 'invited', invitedBy: myEmail(), invitedAt: at, createdAt: at, updatedAt: at
         };
+        if (team) { doc.role = team.role; doc.active = true; }
         return commitWithAudit(function (b) { b.set(ref, doc); },
-          auditEntry('invite', { after: { email: email, roles: roles, sectionGrants: grants, status: 'invited' } }));
+          auditEntry('invite', { after: { email: email, role: doc.role || null, roles: roles, sectionGrants: grants, status: 'invited' } }));
       });
     },
+    // Team page: change a person's role. Admin only (rules). Never deletes.
+    setTeamRole: function (user, role) {
+      needDb();
+      if (SM().TEAM_ROLES.indexOf(role) === -1) return Promise.reject(new Error('Pick a role.'));
+      var team = SM().teamUserFields(role), ref = _db.collection('users').doc(user.id), at = nowIso();
+      return commitWithAudit(function (b) { b.update(ref, { role: team.role, roles: team.roles, updatedAt: at, roleChangedBy: myEmail(), roleChangedAt: at }); },
+        auditEntry('role-change', { before: { email: user.id, role: user.role || null, roles: user.roles || [] }, after: { email: user.id, role: team.role, roles: team.roles } }));
+    },
+    // Deactivate: the person can no longer sign in (status 'inactive'). The profile stays. Reactivating
+    // sends them back to 'invited' with no uid, the same reset the rules describe for a recreated account.
+    deactivateUser: function (user, note) {
+      needDb();
+      if (user.id === myEmail()) return Promise.reject(new Error('You cannot deactivate yourself.'));
+      var ref = _db.collection('users').doc(user.id), at = nowIso();
+      return commitWithAudit(function (b) { b.update(ref, { active: false, status: 'inactive', deactivatedAt: at, deactivatedBy: myEmail(), updatedAt: at }); },
+        auditEntry('deactivate', { note: note || '', before: { email: user.id, role: user.role || null, status: user.status || null }, after: { email: user.id, status: 'inactive', active: false } }));
+    },
+    reactivateUser: function (user) {
+      needDb();
+      var ref = _db.collection('users').doc(user.id), at = nowIso();
+      return commitWithAudit(function (b) { b.update(ref, { active: true, status: 'invited', uid: '', reactivatedAt: at, reactivatedBy: myEmail(), updatedAt: at }); },
+        auditEntry('reactivate', { before: { email: user.id, status: user.status || null }, after: { email: user.id, status: 'invited', active: true } }));
+    },
+    role: function () { return _role ? _role.role : null; },
     // Only an invite nobody has used yet can be cancelled.
     cancelInvite: function (user) {
       needDb();
@@ -786,6 +844,55 @@
         return _docRef.collection('gmailReview').doc(String(email).replace(/\//g, '_')).set({ dismissedAt: nowIso(), dismissedBy: myEmail() }, { merge: true });
       }
     },
+    // SalesBot chat (issue #138). Admins read chatRooms live (rules); every write goes through chatSend,
+    // which builds the context block server side. Replies arrive through chatPost or the Slack bridge.
+    chat: {
+      send: function (roomId, text, clientId) {
+        if (!_currentUser) return Promise.reject(new Error('Sign in first.'));
+        return _currentUser.getIdToken().then(function (token) {
+          return fetch('/api/chatSend', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ roomId: roomId, text: text, clientId: clientId })
+          });
+        }).then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (j) {
+            if (!r.ok || j.ok === false) throw new Error(j.error || ('Chat service answered ' + r.status));
+            return j;
+          });
+        });
+      },
+      // Live transcript of one room, oldest first. Returns an unsubscribe function.
+      watchMessages: function (roomId, onRows, onError) {
+        needDb();
+        return _db.collection('chatRooms').doc(roomId).collection('messages').orderBy('at').limitToLast(200).onSnapshot(function (qs) {
+          onRows(qs.docs.map(docData));
+        }, function (err) { if (onError) onError(err); });
+      },
+      // Room docs (lastBotMessageAt drives the unread dot). Returns an unsubscribe function.
+      watchRooms: function (onRows, onError) {
+        needDb();
+        return _db.collection('chatRooms').onSnapshot(function (qs) {
+          onRows(qs.docs.map(docData));
+        }, function (err) { if (onError) onError(err); });
+      }
+    },
+    // Bank sync (issue #146). Admin only, through the bankSyncNow Function. apply false is a dry run.
+    bankSync: function (apply) {
+      if (!_currentUser) return Promise.reject(new Error('Sign in first.'));
+      return _currentUser.getIdToken().then(function (token) {
+        return fetch('/api/bankSyncNow', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apply: apply === true })
+        });
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok || j.ok === false) throw new Error(j.error || ('Bank sync answered ' + r.status));
+          return j;
+        });
+      });
+    },
     // Backups (issue #111). Status docs are read straight from Firestore (admins only by rule);
     // download and restore go through the backupAdmin Function with the signed-in ID token.
     backups: {
@@ -838,18 +945,294 @@
     exitSplit();
   }
 
+  // ---------------------------------------------------------------------
+  // Team roles and the production copy (issue #156, ERP-11).
+  // admin / staff (and people with no role set, as before): the whole workspace, plus a mirror of the
+  // production tasks and ship-to job summaries into productionTasks / productionJobs (copy, never move),
+  // and floor edits merged back into state.tasks. production / viewer: never read workspace/main; they
+  // work on productionTasks / productionJobs only. Firestore rules enforce this; this is the app side.
+  // ---------------------------------------------------------------------
+  var _role = null;      // { role, legacy, active } for the signed-in person
+  var _floor = null;     // production / viewer session state
+  var _prodSync = null;  // admin / staff session: { tasks, jobs, loadedT, loadedJ, unsubs, timer }
+  var MIRROR_DELAY_MS = 1500;
+  var FLOOR_SAVE_MS = 300;
+  var FLOOR_BATCH = 400;
+
+  // getState throws before the app has a state (first load); the role code just waits then.
+  function safeState() {
+    try { return typeof _api.getState === 'function' ? _api.getState() : null; } catch (e) { return null; }
+  }
+
+  function loadRole(email) {
+    return _db.collection('users').doc(email).get()
+      .then(function (snap) { return SM().teamRoleOf(snap.exists ? (snap.data() || {}) : null); })
+      .catch(function () { return SM().teamRoleOf(null); });
+  }
+
+  function mapDocs(qs) {
+    var m = {};
+    qs.docs.forEach(function (d) { var v = d.data() || {}; if (!v.id) v.id = d.id; m[d.id] = v; });
+    return m;
+  }
+
+  function attachProductionSync() {
+    if (_prodSync) return;
+    var ps = _prodSync = { tasks: {}, jobs: {}, loadedT: false, loadedJ: false, unsubs: [], timer: null, off: false, machines: {}, slots: {}, schedOff: false };
+    function fail(err) { ps.off = true; console.warn('MatrixCloud production sync off', err && err.code); }
+    try {
+      ps.unsubs.push(_db.collection('productionTasks').onSnapshot(function (qs) {
+        ps.tasks = mapDocs(qs); ps.loadedT = true;
+        mergeFloorEdits();
+        scheduleMirror();
+      }, fail));
+      ps.unsubs.push(_db.collection('productionJobs').onSnapshot(function (qs) {
+        ps.jobs = mapDocs(qs); ps.loadedJ = true;
+        scheduleMirror();
+      }, fail));
+      // Scheduling copy (issue #151). Its own failure switch: the task mirror keeps working if these rules are not deployed yet.
+      function schedFail(err) { ps.schedOff = true; console.warn('MatrixCloud schedule sync off', err && err.code); }
+      ps.unsubs.push(_db.collection('machines').onSnapshot(function (qs) { ps.machines = mapDocs(qs); ps.loadedM = true; scheduleMirror(); }, schedFail));
+      ps.unsubs.push(_db.collection('machineSlots').onSnapshot(function (qs) { ps.slots = mapDocs(qs); ps.loadedS = true; mergeFloorEdits(); scheduleMirror(); }, schedFail));
+    } catch (e) { fail(e); }
+  }
+
+  function detachProductionSync() {
+    if (!_prodSync) return;
+    _prodSync.unsubs.forEach(function (u) { try { u(); } catch (e) { /* ignore */ } });
+    if (_prodSync.timer) clearTimeout(_prodSync.timer);
+    _prodSync = null;
+  }
+
+  // Floor edits newer than the CRM copy come back into state.tasks; the normal save carries them to workspace/main.
+  function mergeFloorEdits() {
+    if (!_prodSync || _applying || _writing) return;
+    var state = safeState();
+    if (!state || (state.settings && state.settings.floor)) return;
+    var n = SM().mergeProductionEdits(state, Object.keys(_prodSync.tasks).map(function (k) { return _prodSync.tasks[k]; }), { source: 'production-role' });
+    if (!_prodSync.schedOff && _prodSync.loadedS && SM().mergeSlotEdits) n += SM().mergeSlotEdits(state, Object.keys(_prodSync.slots).map(function (k) { return _prodSync.slots[k]; }), { source: 'production-role' });
+    if (!n) return;
+    if (typeof _api.saveLocal === 'function') _api.saveLocal();
+    if (typeof _api.render === 'function') _api.render();
+    queueCloudSave();
+  }
+
+  function scheduleMirror() {
+    var ps = _prodSync;
+    if (!ps || ps.off || !ps.loadedT || !ps.loadedJ) return;
+    if (ps.timer) clearTimeout(ps.timer);
+    ps.timer = setTimeout(function () { ps.timer = null; mergeFloorEdits(); mirrorProduction(); mirrorSchedule(); }, MIRROR_DELAY_MS);
+  }
+
+  // Machines and machine slots copy (issue #151). Writes only the docs that changed, never deletes, and never
+  // overwrites a floor status edit the CRM has not merged yet. Stops quietly if the rules are not deployed.
+  function mirrorSchedule() {
+    var ps = _prodSync;
+    if (!ps || ps.schedOff || !ps.loadedM || !ps.loadedS || _writing || _applying) return;
+    var state = safeState();
+    if (!state || (state.settings && state.settings.floor) || !SM().deriveScheduleView) return;
+    var sm = SM(), view = sm.deriveScheduleView(state);
+    var ops = sm.productionMirrorDiff(view.machines, ps.machines).map(function (d) { return ['machines', d]; })
+      .concat(sm.productionMirrorDiff(view.slots, ps.slots).map(function (d) { return ['machineSlots', d]; }));
+    if (!ops.length) return;
+    var chunks = [];
+    for (var i = 0; i < ops.length; i += FLOOR_BATCH) chunks.push(ops.slice(i, i + FLOOR_BATCH));
+    chunks.reduce(function (p, chunk) {
+      return p.then(function () {
+        var b = _db.batch();
+        chunk.forEach(function (o) { b.set(_db.collection(o[0]).doc(o[1].id), o[1]); });
+        return b.commit();
+      });
+    }, Promise.resolve()).catch(function (err) {
+      ps.schedOff = true;
+      console.warn('MatrixCloud schedule mirror failed', err && err.code);
+    });
+  }
+
+  // Writes only the docs that changed. Never deletes. Skips tasks the floor edited and CRM has not merged yet.
+  function mirrorProduction() {
+    var ps = _prodSync;
+    if (!ps || ps.off || _writing || _applying) { if (ps && !ps.off) scheduleMirror(); return; }
+    var state = safeState();
+    if (!state || (state.settings && state.settings.floor) || !state.tasks) return;
+    var sm = SM(), view = sm.deriveProductionView(state);
+    var tw = sm.productionMirrorDiff(view.tasks, ps.tasks), jw = sm.productionMirrorDiff(view.jobs, ps.jobs);
+    var ops = tw.map(function (d) { return ['productionTasks', d]; }).concat(jw.map(function (d) { return ['productionJobs', d]; }));
+    if (!ops.length) return;
+    var chunks = [];
+    for (var i = 0; i < ops.length; i += FLOOR_BATCH) chunks.push(ops.slice(i, i + FLOOR_BATCH));
+    chunks.reduce(function (p, chunk) {
+      return p.then(function () {
+        var b = _db.batch();
+        chunk.forEach(function (o) { b.set(_db.collection(o[0]).doc(o[1].id), o[1]); });
+        return b.commit();
+      });
+    }, Promise.resolve()).catch(function (err) {
+      ps.off = true; // rules not deployed yet, or no access: stop quietly, nothing else depends on the copy
+      console.warn('MatrixCloud production mirror failed', err && err.code);
+    });
+  }
+
+  // ---- production / viewer session ----
+  function enterFloor(user, role) {
+    ensureBooted();
+    var fl = _floor = { role: role, tasks: {}, jobs: {}, machines: {}, slots: {}, slotDirty: {}, loadedT: false, loadedJ: false, unsubs: [], timer: null, logged: {}, dirty: {}, base: null, bootLog: {} };
+    var cur = safeState();
+    fl.base =cur ? JSON.parse(JSON.stringify(cur)) : {};
+    // Machines and slots (issue #151): a failed listen (rules not deployed yet) just leaves the schedule empty.
+    ['machines', 'machineSlots'].forEach(function (col) {
+      fl.unsubs.push(_db.collection(col).onSnapshot(function (qs) {
+        if (_floor !== fl) return;
+        if (col === 'machines') fl.machines = mapDocs(qs); else fl.slots = mapDocs(qs);
+        floorApply();
+      }, function (err) { console.warn('MatrixCloud floor schedule listen failed', col, err && err.code); }));
+    });
+    ['productionTasks', 'productionJobs'].forEach(function (col) {
+      fl.unsubs.push(_db.collection(col).onSnapshot(function (qs) {
+        if (_floor !== fl) return;
+        if (col === 'productionTasks') { fl.tasks = mapDocs(qs); fl.loadedT = true; } else { fl.jobs = mapDocs(qs); fl.loadedJ = true; }
+        floorApply();
+      }, function (err) {
+        console.warn('MatrixCloud floor listen failed', col, err);
+        setStatus('Could not load production data: ' + (err && err.message ? err.message : String(err)), true);
+      }));
+    });
+  }
+
+  function floorApply() {
+    var fl = _floor;
+    if (!fl || !fl.loadedT || !fl.loadedJ) return;
+    var local = safeState();
+    var byId = {};
+    ((local && local.tasks) || []).forEach(function (t) { if (t && t.id) byId[t.id] = t; });
+    var tasks = Object.keys(fl.tasks).map(function (id) {
+      var remote = fl.tasks[id], mine = byId[id];
+      // a local edit not saved yet (or newer than the cloud copy) stays
+      return mine && (fl.dirty[id] || String(mine.updatedAt || '') > String(remote.updatedAt || '')) ? mine : remote;
+    });
+    var jobs = Object.keys(fl.jobs).map(function (id) { return fl.jobs[id]; });
+    var keepLog = (local && local.changeLog) || [];
+    _applying = true;
+    try {
+      var localSlots = {};
+      ((local && local.machineSlots) || []).forEach(function (x) { if (x && x.id) localSlots[x.id] = x; });
+      var slots = Object.keys(fl.slots).map(function (id) {
+        var remote = fl.slots[id], mine = localSlots[id];
+        return mine && (fl.slotDirty[id] || String(mine.updatedAt || '') > String(remote.updatedAt || '')) ? mine : remote;
+      });
+      var s = SM().floorState(fl.base, tasks, jobs, Object.keys(fl.machines).map(function (id) { return fl.machines[id]; }), slots);
+      s.changeLog = keepLog;
+      if (typeof _api.setState === 'function') _api.setState(s);
+      if (typeof _api.saveLocal === 'function') _api.saveLocal();
+      if (typeof _api.render === 'function') _api.render();
+    } catch (e) {
+      console.warn('MatrixCloud apply floor state failed', e);
+    } finally {
+      _applying = false;
+    }
+  }
+
+  function leaveFloor() {
+    if (!_floor) return;
+    _floor.unsubs.forEach(function (u) { try { u(); } catch (e) { /* ignore */ } });
+    if (_floor.timer) clearTimeout(_floor.timer);
+    _floor = null;
+  }
+
+  // Writes the floor-editable fields of changed tasks, plus new change log entries to productionLog.
+  // A viewer writes nothing (rules refuse it too).
+  function queueFloorSave() {
+    var fl = _floor;
+    if (!fl || _applying || !_currentUser) return;
+    if (fl.role !== 'production') return;
+    if (fl.timer) clearTimeout(fl.timer);
+    fl.timer = setTimeout(function () {
+      fl.timer = null;
+      var state = safeState();
+      if (!state || _floor !== fl) return;
+      var sm = SM(), ops = [], marks = [];
+      (state.tasks || []).forEach(function (t) {
+        var known = fl.tasks[t.id];
+        if (!known || !sm.isProductionTask(t) || String(t.updatedAt || '') <= String(known.updatedAt || '')) return;
+        var patch = {};
+        sm.PRODUCTION_FLOOR_EDIT_FIELDS.forEach(function (k) { patch[k] = t[k] === undefined ? null : t[k]; });
+        patch.updatedBy = myEmail();
+        ops.push({ ref: _db.collection('productionTasks').doc(t.id), patch: patch });
+        marks.push(function () { fl.tasks[t.id] = Object.assign({}, known, patch); delete fl.dirty[t.id]; });
+        fl.dirty[t.id] = true;
+      });
+      (state.machineSlots || []).forEach(function (x) {
+        var known = fl.slots[x.id];
+        if (!known || String(x.updatedAt || '') <= String(known.updatedAt || '') || known.status === 'cancelled') return;
+        var patch = {};
+        sm.SLOT_FLOOR_EDIT_FIELDS.forEach(function (k) { patch[k] = x[k] === undefined ? null : x[k]; });
+        patch.updatedBy = myEmail();
+        ops.push({ ref: _db.collection('machineSlots').doc(x.id), patch: patch });
+        marks.push(function () { fl.slots[x.id] = Object.assign({}, known, patch); delete fl.slotDirty[x.id]; });
+        fl.slotDirty[x.id] = true;
+      });
+      var logs = [];
+      (state.changeLog || []).forEach(function (c) {
+        if (!c || !c.id || fl.logged[c.id]) return;
+        logs.push(c);
+      });
+      if (!ops.length && !logs.length) return;
+      var all = ops.map(function (o) { return { u: o }; }).concat(logs.map(function (c) { return { l: c }; }));
+      var chunks = [];
+      for (var i = 0; i < all.length; i += FLOOR_BATCH) chunks.push(all.slice(i, i + FLOOR_BATCH));
+      chunks.reduce(function (p, chunk) {
+        return p.then(function () {
+          var b = _db.batch();
+          chunk.forEach(function (x) {
+            if (x.u) b.update(x.u.ref, x.u.patch);
+            else b.set(_db.collection('productionLog').doc(x.l.id), {
+              id: x.l.id, by: myEmail(), at: x.l.at || nowIso(), action: x.l.action || '', entityType: x.l.entityType || 'task', entityId: x.l.entityId || '',
+              field: x.l.field || null, oldValue: x.l.oldValue == null ? null : x.l.oldValue, newValue: x.l.newValue == null ? null : x.l.newValue,
+              detail: x.l.detail || '', source: 'production-role'
+            });
+          });
+          return b.commit();
+        });
+      }, Promise.resolve()).then(function () {
+        marks.forEach(function (m) { m(); });
+        logs.forEach(function (c) { fl.logged[c.id] = true; });
+        settleWaiters(Infinity);
+      }).catch(function (err) {
+        console.warn('MatrixCloud floor save failed', err);
+        if (typeof _api.onCloudSaveError === 'function') _api.onCloudSaveError(err);
+        setTimeout(function () { if (_floor === fl) queueFloorSave(); }, 5000);
+      });
+    }, FLOOR_SAVE_MS);
+  }
+
   function onAuthed(user) {
     hideGate();
     setStatus('');
-    applyAuthChrome(user);
-    var path = parseStatePath();
-    _docRef = _db.collection(path.collection).doc(path.doc);
-    attachSnapshot();
+    var email = String(user.email || '').toLowerCase();
+    loadRole(email).then(function (r) {
+      _role = r;
+      if (r.role === 'none') {
+        _refusal = email + ' was deactivated. Ask an admin.';
+        _auth.signOut().finally(function () { onSignedOut(_refusal, true); });
+        return;
+      }
+      applyAuthChrome(user);
+      if (typeof _api.setTeamRole === 'function') _api.setTeamRole(r.role, r.legacy);
+      if (SM().isFloorRole(r.role)) { enterFloor(user, r.role); return; }
+      var path = parseStatePath();
+      _docRef = _db.collection(path.collection).doc(path.doc);
+      attachSnapshot();
+      attachProductionSync();
+    });
   }
 
   function onSignedOut(message, isError) {
     _gmail = null; // Gmail access ends with the Matrix sign-in
     detachSnapshot();
+    detachProductionSync();
+    leaveFloor();
+    _role = null;
+    if (typeof _api.setTeamRole === 'function') _api.setTeamRole('admin', true);
     _docRef = null;
     _baseUpdatedAt = null;
     if (_saveTimer) { clearTimeout(_saveTimer); _saveTimer = null; }
@@ -916,7 +1299,10 @@
   // keep the local copy in Time machine, reload the cloud copy. Equality, not "newer than",
   // so clocks on different machines do not matter. Every writer (CLI included) sets updatedAt.
   function queueCloudSave() {
+    if (_floor) { queueFloorSave(); return; } // production and viewer sessions never write workspace/main
     if (!_ready || !_docRef || _applying || !_currentUser) return;
+    var cur = safeState();
+    if (cur && cur.settings && cur.settings.floor) return; // a floor copy must never reach workspace/main
     if (_saveTimer) clearTimeout(_saveTimer);
     _saveTimer = setTimeout(function () {
       _saveTimer = null;
@@ -924,6 +1310,7 @@
       var state = typeof _api.getState === 'function' ? _api.getState() : null;
       if (!state) return;
       if (_split) { saveSplit(state); return; }
+      var seq = ++_saveSeq;
       _writing = true;
       _lastWriteAt = Date.now();
       var conflict = null;
@@ -952,12 +1339,14 @@
           // An admin moved the records to split storage. Keep this tab's copy in Time machine, then load the split copy.
           if (typeof _api.snapshotLocal === 'function') _api.snapshotLocal('before-split-reload');
           enterSplit(splitSwitched);
+          settleWaiters(seq, new Error('The records moved to split storage; redo the change'));
           return;
         }
-        if (conflict) notifyConflict(conflict);
-        else if (writtenAt) _baseUpdatedAt = writtenAt;
+        if (conflict) { notifyConflict(conflict); settleWaiters(seq, new Error('The cloud copy changed first')); }
+        else if (writtenAt) { _baseUpdatedAt = writtenAt; settleWaiters(seq); scheduleMirror(); }
       }).catch(function (err) {
         _writing = false;
+        settleWaiters(seq, err || new Error('Save failed'));
         console.warn('MatrixCloud queueCloudSave failed', err);
         // Offline or transient error: try again shortly with whatever is current. Never force.
         if (typeof _api.onCloudSaveError === 'function') _api.onCloudSaveError(err);
@@ -1252,6 +1641,7 @@
     start: start,
     gmail: gmail,
     queueCloudSave: queueCloudSave,
+    whenSaved: whenSaved,
     signIn: signIn,
     signOut: signOut,
     isApplying: function () { return _applying; },

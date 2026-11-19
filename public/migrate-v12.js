@@ -972,12 +972,12 @@
   var ENRICH_LOG_CAP = 500;
   var ENRICH_LEAD_LOCKED = ['id', 'stage', 'stageEnteredAt', 'customerId', 'createdAt', 'updatedAt', 'lastActivityAt',
     'notes', 'timeline', 'files', 'contactIds', 'primaryContactId', 'projectIds', 'status', 'type', 'coverFileId',
-    'convertedAt', 'enrichment', 'pendingCustomerQuotes', 'followUps', 'lostReason', 'samples', 'invoices', 'docLinks'];
+    'convertedAt', 'enrichment', 'pendingCustomerQuotes', 'followUps', 'lostReason', 'samples', 'invoices', 'docLinks', 'nextPhases'];
   var ENRICH_CUSTOMER_LOCKED = ['id', 'normalizedName', 'createdAt', 'updatedAt', 'coverFileId', 'driveFolderId'];
   var ENRICH_CONTACT_FIELDS = ['name', 'role', 'email', 'phone', 'notes', 'decisionMaker', 'buyingRole'];
   var LEGACY_CONTACT_FIELDS = { contactName: 'name', contactEmail: 'email', contactPhone: 'phone' };
   var ENRICH_KNOWN_KEYS = ['leadId', 'ifUpdatedAt', 'fields', 'customer', 'contactsAdd', 'contactsUpdate', 'notesAdd',
-    'timelineAdd', 'filesAdd', 'quotesAdd', 'sources', 'overwrite', 'samplesAdd', 'invoicesAdd', 'docLinksAdd'];
+    'timelineAdd', 'filesAdd', 'quotesAdd', 'sources', 'overwrite', 'samplesAdd', 'invoicesAdd', 'docLinksAdd', 'nextPhases'];
 
   function isBlank(v) {
     if (v === undefined || v === null) return true;
@@ -1015,7 +1015,7 @@
     return {
       patches: 0, leadsTouched: 0, fieldsFilled: 0, fieldsOverwritten: 0, conflicts: 0, unchanged: 0,
       contactsAdded: 0, contactsUpdated: 0, notesAdded: 0, timelineAdded: 0, filesAdded: 0, quotesHeld: 0, quotesMarkedSent: 0, quotesMarkedAccepted: 0, quotesUpdated: 0, sectionRowsAdded: 0,
-      sourcesAdded: 0, duplicates: 0, skippedUnknown: [], skippedStale: [], skippedNoAccess: [], ignored: [],
+      sourcesAdded: 0, nextPhasesAdded: 0, nextPhasesUpdated: 0, duplicates: 0, skippedUnknown: [], skippedStale: [], skippedNoAccess: [], ignored: [],
       frozen: false
     };
   }
@@ -1513,6 +1513,23 @@
         leadChanged = true;
       });
 
+      // Next phases (#165): upsert by id, validated and clamped. Never replaces the list, never deletes
+      // ("dropped" is a status). Money here is expected, not booked.
+      (Array.isArray(patch.nextPhases) ? patch.nextPhases : []).forEach(function (raw) {
+        var r = upsertNextPhase(deal, raw, { at: at, source: 'bot' });
+        if (r.action === 'rejected') { summary.ignored.push(label + ' nextPhases: ' + r.bad.join(', ') + ', item ignored'); return; }
+        if (r.action === 'unchanged') { summary.unchanged += 1; return; }
+        var phs = r.item.phase + ' $' + r.item.amount + ' at ' + r.item.confidence + '% (' + r.item.status + ')';
+        if (r.action === 'added') {
+          summary.nextPhasesAdded += 1;
+          log('lead', deal.id, 'enrich-add', 'nextPhases', null, r.item.id + ': ' + phs,'Added next phase ' + phs);
+        } else {
+          summary.nextPhasesUpdated += 1;
+          log('lead', deal.id, 'enrich-update', 'nextPhases', null, r.item.id + ': ' + phs,'Updated next phase ' + phs);
+        }
+        leadChanged = true;
+      });
+
       // Sources per field: add-only union on the lead's enrichment block.
       Object.keys(fieldSources).forEach(function (f) {
         var refs = Array.isArray(fieldSources[f]) ? fieldSources[f] : [fieldSources[f]];
@@ -1566,12 +1583,167 @@
     if (s.quotesMarkedAccepted) lines.push(s.quotesMarkedAccepted + ' quotes marked accepted');
     if (s.quotesUpdated) lines.push(s.quotesUpdated + ' quotes got a PDF link');
     if (s.sectionRowsAdded) lines.push(s.sectionRowsAdded + ' samples or document links added');
+    if (s.nextPhasesAdded || s.nextPhasesUpdated) lines.push(s.nextPhasesAdded + ' next phases added, ' + s.nextPhasesUpdated + ' updated');
     if (s.sourcesAdded) lines.push(s.sourcesAdded + ' source refs added');
     if (s.unchanged || s.duplicates) lines.push(s.unchanged + ' unchanged fields, ' + s.duplicates + ' duplicates skipped');
     if (s.skippedUnknown.length) lines.push('Skipped, unknown leadId: ' + s.skippedUnknown.join(', '));
     if (s.skippedStale.length) lines.push('Skipped, changed since ifUpdatedAt: ' + s.skippedStale.join(', '));
     if (s.skippedNoAccess.length) lines.push('Skipped, no write access: ' + s.skippedNoAccess.join(', '));
     return lines;
+  }
+
+  // ---------------------------------------------------------------------
+  // Next-phase money (issue #165). Revenue we expect from the next phase of a job already sold on Design,
+  // DFM or Prototyping. Lives on the deal as nextPhases: [] (absent = empty). Never counted in booked
+  // revenue, ARR, sold/paid, pipeline face values or sales KPIs: nothing else reads this field.
+  // Suggestions are computed on render and only written when someone taps Add.
+  // ---------------------------------------------------------------------
+  var NEXT_PHASE_STATUSES = ['open', 'realized', 'dropped'];
+  var NEXT_PHASE_SOURCES = ['suggested', 'human', 'bot'];
+  var NEXT_PHASE_DEFAULT_DAYS = 60;
+  var NEXT_PHASE_RULES = {};
+  ['design-in-progress', 'round-1', 'round-2', 'round-3', 'sku-design-dfm'].forEach(function (s) {
+    NEXT_PHASE_RULES[s] = { phase: 'Prototyping', valueKey: 'prototyping', confidence: 70 };
+  });
+  ['prototyping-in-progress', 'round-1-fwa', 'round-2-d3x', 'round-3-tfm', 'sku-prototyping'].forEach(function (s) {
+    NEXT_PHASE_RULES[s] = { phase: 'Tooling', valueKey: 'tooling', confidence: 60 };
+  });
+  ['sku-tooling-molds', 'won-tooling-committed'].forEach(function (s) {
+    NEXT_PHASE_RULES[s] = { phase: 'First article', valueKey: null, confidence: 80 };
+  });
+  NEXT_PHASE_RULES['sku-first-article'] = { phase: 'Production run', valueKey: 'productionArr', confidence: 50 };
+
+  function nextPhaseList(deal) {
+    return deal && Array.isArray(deal.nextPhases) ? deal.nextPhases.filter(function (p) { return p && typeof p === 'object'; }) : [];
+  }
+
+  function nextPhaseAmount(p) { var n = Number(p && p.amount); return isFinite(n) && n > 0 ? n : 0; }
+
+  function nextPhaseConfidence(p) {
+    var n = Number(p && p.confidence);
+    return isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+  }
+
+  function addDaysIso(day, n) {
+    var d = new Date(day + 'T12:00:00Z');
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+  }
+
+  // The one-tap suggestion for a deal, or null. Never writes. Null when the stage has no rule, the deal is
+  // lost or archived, or the deal already has an item for that phase (open, realized or dropped).
+  function suggestNextPhase(deal, now) {
+    if (!deal || deal.archived || deal.status === 'lost') return null;
+    var rule = NEXT_PHASE_RULES[deal.stage];
+    if (!rule) return null;
+    var have = nextPhaseList(deal).some(function (p) { return String(p.phase || '').toLowerCase() === rule.phase.toLowerCase(); });
+    if (have) return null;
+    var amount = rule.valueKey ? Math.max(0, Number((deal.values || {})[rule.valueKey]) || 0) : 0;
+    return {
+      phase: rule.phase, amount: amount, confidence: rule.confidence,
+      expectedDate: addDaysIso(pacificDay(now || undefined), NEXT_PHASE_DEFAULT_DAYS), source: 'suggested'
+    };
+  }
+
+  // Open items of a deal, soonest date first (no date last).
+  function openNextPhases(deal) {
+    return nextPhaseList(deal).filter(function (p) { return p.status === 'open'; }).sort(function (a, b) {
+      var da = a.expectedDate || '9999', db = b.expectedDate || '9999';
+      return da < db ? -1 : da > db ? 1 : 0;
+    });
+  }
+
+  // { raw, weighted, count } over open items only. Realized and dropped items drop out.
+  function nextPhaseTotals(deals) {
+    var raw = 0, weighted = 0, count = 0;
+    (deals || []).forEach(function (d) {
+      if (!d || d.archived || d.status === 'lost') return;
+      nextPhaseList(d).forEach(function (p) {
+        if (p.status !== 'open') return;
+        var a = nextPhaseAmount(p);
+        raw += a; weighted += a * nextPhaseConfidence(p) / 100; count += 1;
+      });
+    });
+    return { raw: Math.round(raw * 100) / 100, weighted: Math.round(weighted * 100) / 100, count: count };
+  }
+
+  // Validate and upsert one item by id. Never deletes; "dropped" is a status. Returns
+  // { item, action: 'added'|'updated'|'unchanged'|'rejected', bad: [] }.
+  function upsertNextPhase(deal, raw, o) {
+    o = o || {};
+    var at = o.at || nowIso();
+    var bad = [];
+    if (!deal || !raw || typeof raw !== 'object' || Array.isArray(raw)) return { item: null, action: 'rejected', bad: ['not an object'] };
+    if (!Array.isArray(deal.nextPhases)) deal.nextPhases = [];
+    var id = raw.id ? String(raw.id) : '';
+    var cur = id ? deal.nextPhases.filter(function (p) { return p && p.id === id; })[0] : null;
+    var next = cur ? JSON.parse(JSON.stringify(cur)) : {
+      id: id || makeId('np'), phase: '', amount: 0, expectedDate: '', confidence: 50, status: 'open', realizedRef: null,
+      createdAt: at, updatedAt: at, source: NEXT_PHASE_SOURCES.indexOf(o.source) !== -1 ? o.source : 'human'
+    };
+    if (raw.phase !== undefined) {
+      var ph = String(raw.phase == null ? '' : raw.phase).trim().slice(0, 60);
+      if (!ph) bad.push('phase is empty'); else next.phase = ph;
+    }
+    if (!next.phase) bad.push('phase is required');
+    if (raw.amount !== undefined) {
+      var am = Number(String(raw.amount).replace(/[$,\s]/g, ''));
+      if (raw.amount === '' || raw.amount === null || !isFinite(am)) bad.push('amount is not a number'); else next.amount = Math.round(Math.max(0, am) * 100) / 100;
+    }
+    if (raw.expectedDate !== undefined) {
+      var ed = String(raw.expectedDate == null ? '' : raw.expectedDate).trim();
+      if (ed !== '' && !isIsoDay(ed)) bad.push('expectedDate must be YYYY-MM-DD or empty'); else next.expectedDate = ed;
+    }
+    if (raw.confidence !== undefined) {
+      var cf = Number(raw.confidence);
+      if (raw.confidence === '' || raw.confidence === null || !isFinite(cf)) bad.push('confidence is not a number'); else next.confidence = Math.round(Math.max(0, Math.min(100, cf)));
+    }
+    if (raw.status !== undefined) {
+      var st = String(raw.status).trim().toLowerCase();
+      if (NEXT_PHASE_STATUSES.indexOf(st) === -1) bad.push('status must be open, realized or dropped'); else next.status = st;
+    }
+    if (raw.realizedRef !== undefined) {
+      var rr = raw.realizedRef;
+      if (rr === null) next.realizedRef = null;
+      else if (rr && typeof rr === 'object' && ['quote', 'po', 'order'].indexOf(rr.type) !== -1 && rr.id) next.realizedRef = { type: rr.type, id: String(rr.id) };
+      else bad.push('realizedRef must be { type: quote|po|order, id } or null');
+    }
+    if (next.status !== 'realized' && raw.realizedRef === undefined) next.realizedRef = next.status === 'open' ? null : next.realizedRef;
+    if (bad.length) return { item: null, action: 'rejected', bad: bad };
+    if (cur) {
+      var same = ['phase', 'amount', 'expectedDate', 'confidence', 'status', 'realizedRef'].every(function (k) { return sameValue(cur[k], next[k]); });
+      if (same) return { item: cur, action: 'unchanged', bad: [] };
+      next.updatedAt = at;
+      deal.nextPhases[deal.nextPhases.indexOf(cur)] = next;
+      return { item: next, action: 'updated', bad: [] };
+    }
+    deal.nextPhases.push(next);
+    return { item: next, action: 'added', bad: [] };
+  }
+
+  // Mark one item realized and link what realized it ({ type: quote|po|order, id } or null).
+  function realizeNextPhase(deal, phaseId, ref, o) {
+    var item = nextPhaseList(deal).filter(function (p) { return p.id === phaseId; })[0];
+    if (!item) return null;
+    var r = upsertNextPhase(deal, { id: phaseId, status: 'realized', realizedRef: ref || null }, o);
+    return r.action === 'rejected' ? null : r.item;
+  }
+
+  // Quotes, POs and orders made for this deal after the item was added: what "Mark realized" can link to.
+  // Newest first. Reads only.
+  function nextPhaseRealizeCandidates(state, deal, item) {
+    var since = String((item && item.createdAt) || '');
+    var out = [];
+    function add(type, rec, label) {
+      if (!rec || !rec.id) return;
+      var at = String(rec.createdAt || rec.at || '');
+      if (since && at && at < since) return;
+      out.push({ type: type, id: rec.id, label: label, at: at });
+    }
+    (state.customerQuotes || []).forEach(function (q) { if (q && q.dealId === deal.id) add('quote', q, 'Quote ' + (q.number || q.id)); });
+    (state.orders || []).forEach(function (x) { if (x && x.dealId === deal.id) add('order', x, 'Order ' + (x.id)); });
+    (state.customerPos || []).forEach(function (p) { if (p && deal.customerId && p.customerId === deal.customerId) add('po', p, 'PO ' + (p.poNumber || p.id)); });
+    return out.sort(function (a, b) { return a.at < b.at ? 1 : a.at > b.at ? -1 : 0; });
   }
 
   // Bot grant section keys (quotes, cold-leads, inbound, customers, tasks) against lead boards.
@@ -1649,7 +1821,7 @@
     'values.partnerServices', 'values.productionArr', 'sellPrice', 'tiers', 'annualQty'];
   var QUOTE_FIELD_LABELS = {
     name: 'Name', moldsRequired: 'Molds required', 'values.designDfm': 'Design/DFM', 'values.prototyping': 'Prototyping',
-    'values.tooling': 'Tooling/Molds', 'values.partnerServices': 'Partner services', 'values.productionArr': 'ARR',
+    'values.tooling': 'Tooling/Molds', 'values.partnerServices': 'SquidLaunch services', 'values.productionArr': 'ARR',
     sellPrice: 'Unit price', tiers: 'Qty ladder', annualQty: 'Annual qty'
   };
 
@@ -2627,7 +2799,7 @@
       if (byDomain.length === 1) return { customer: byDomain[0], via: 'domain', candidates: [byDomain[0].id] };
       if (byDomain.length > 1) return { customer: null, candidates: byDomain.map(function (c) { return c.id; }), reason: 'More than one customer matches the email domain' };
     }
-    // Close names ("Northwind" for "Northwind Equipment") are suggestions for Owner, never a match.
+    // Close names ("Acme" for "Acme Equipment") are suggestions for Owner, never a match.
     var similar = state.customers.filter(function (c) {
       return !c.archived && names.some(function (n) { return similarNames(n, c.normalizedName) || toList(c.aka).some(function (a) { return similarNames(n, normalizeCompanyName(a)); }); });
     });
@@ -2638,7 +2810,7 @@
     return { customer: null, candidates: [], reason: 'No customer matches ' + label };
   }
 
-  // Every word of the shorter name is in the longer one ("northwind" and "northwind equipment").
+  // Every word of the shorter name is in the longer one ("acme" and "Acme Equipment").
   function similarNames(a, b) {
     if (!a || !b || a === b) return false;
     var ta = a.split(' '), tb = b.split(' ');
@@ -2724,6 +2896,7 @@
     var by = String(opts.by || 'unknown').toLowerCase();
     var actedFor = opts.actedFor ? String(opts.actedFor).toLowerCase() : null;
     var admin = !!opts.isAdmin;
+    var src = opts.source || PO_SOURCE;
     var summary = opts.summary || emptyPoSummary();
     var ignored = summary.ignored;
     raw = raw && typeof raw === 'object' ? raw : {};
@@ -2734,7 +2907,7 @@
 
     function log(entityType, entityId, action, field, oldValue, newValue, detail) {
       state.changeLog.push({
-        id: makeId('chg'), at: at, who: by, by: by, actedFor: actedFor, source: PO_SOURCE, action: action,
+        id: makeId('chg'), at: at, who: by, by: by, actedFor: actedFor, source: src, action: action,
         entityType: entityType, entityId: entityId || null, field: field || null,
         oldValue: oldValue === undefined ? null : oldValue, newValue: newValue === undefined ? null : newValue, detail: detail
       });
@@ -2779,7 +2952,7 @@
         reasons.push('A new customer has no SKUs yet: set createSkus and a skuCode on every line');
         missingSkus = codes.map(function (c) { return c.code; }).filter(Boolean);
       } else {
-        var made = findOrCreateCustomer(state, toList(spec.name)[0], PO_SOURCE, at);
+        var made = findOrCreateCustomer(state, toList(spec.name)[0], src, at);
         cust = made.customer;
         if (made.created) {
           var aka = toList(spec.aka).map(function (a) { return String(a).trim(); }).filter(Boolean);
@@ -2809,7 +2982,7 @@
         result.proposalId = pending.id;
       } else {
         var prop = {
-          id: makeId('prp'), at: at, bot: by, actedFor: actedFor, source: PO_SOURCE, action: 'po-upsert',
+          id: makeId('prp'), at: at, bot: by, actedFor: actedFor, source: src, action: 'po-upsert',
           entityType: cust ? 'customer' : 'po', entityId: cust ? cust.id : null,
           payload: { poKey: key, po: copy, reasons: reasons, candidates: match.candidates, missingSkus: missingSkus },
           summary: summaryText, status: 'pending', resolvedAt: null, resolvedBy: null
@@ -2842,7 +3015,7 @@
     if (created) {
       po = {
         id: makeId('po'), customerId: cust.id, poNumber: poNo, poDate: '', requiredDate: '', terms: '', buyer: '', shipVia: '', shipTo: '',
-        fileId: null, status: 'open', notes: '', lines: [], source: PO_SOURCE, sources: [], createdAt: at, createdBy: by, updatedAt: at
+        fileId: null, status: 'open', notes: '', lines: [], source: src, sources: [], createdAt: at, createdBy: by, updatedAt: at
       };
       state.customerPos.push(po);
       log('po', po.id, 'create', null, null, poNo, 'Added customer PO ' + poNo + ' for ' + cust.name);
@@ -2954,7 +3127,7 @@
         line = {
           id: makeId('pol'), lineNo: lineNo, skuId: sku.id, description: desc, revision: revision,
           qty: qty == null ? '' : qty, unitPrice: unit == null ? '' : unit, amount: amount == null ? '' : amount, shipDate: ship,
-          stage: stage, status: poStatusForStage(state, stage), stageEnteredAt: at, source: PO_SOURCE
+          stage: stage, status: poStatusForStage(state, stage), stageEnteredAt: at, source: src
         };
         po.lines.push(line);
         used[line.id] = true;
@@ -3067,6 +3240,268 @@
     return res;
   }
 
+  // ---------------------------------------------------------------------
+  // Gmail push (issue #147): classify an email and detect customer POs. Pure: the Functions read mail
+  // (gmail.readonly) and pass plain objects; nothing here touches the network. An email is
+  // em = { id, threadId, mailbox, direction, date, from: { email, name }, subject, snippet, text, attachments: [{ filename,
+  // mimeType, text? }] } where text is the plain body and attachment.text is extracted PDF text (both may be empty).
+  // ---------------------------------------------------------------------
+  var GMAIL_PO_SOURCE = 'gmail-po';
+  var GMAIL_PO_ACTOR = 'bot@bots.example';
+  var CARRIER_DOMAINS = ['ups.com', 'fedex.com', 'usps.com', 'dhl.com', 'ontrac.com', 'lasership.com'];
+  var PO_NUM_RES = [
+    /\bPO\b\s*(?:#|no\.?|num(?:ber)?\.?)?\s*[:#-]?\s*([A-Z0-9][A-Z0-9-]{2,})/gi,
+    /purchase\s+order\s*(?:#|no\.?|num(?:ber)?\.?)?\s*[:#-]?\s*([A-Z0-9][A-Z0-9-]{2,})/gi
+  ];
+  var PO_LINE_RE = /^\s*(?:(\d{1,3})\s+)?([A-Z0-9][A-Z0-9._\/-]{2,})\s+(.*?)\s*\b(\d[\d,]*(?:\.\d+)?)\s*(?:EA|EACH|PCS?|PIECES|UNITS?)?\s+\$?\s*(\d[\d,]*\.\d{2,4})(?:\s+\$?\s*(\d[\d,]*\.\d{2}))?\s*$/i;
+
+  // "PO box" and "purchase order attached" give no number, so they are not POs. A number needs a digit.
+  function gmailPoNumbers(text) {
+    var out = [];
+    var s = String(text == null ? '' : text);
+    PO_NUM_RES.forEach(function (re0) {
+      var re = new RegExp(re0.source, 'gi'), m;
+      while ((m = re.exec(s))) {
+        var tok = m[1].replace(/-+$/, '');
+        if (/\d/.test(tok) && out.indexOf(tok) === -1) out.push(tok);
+      }
+    });
+    return out;
+  }
+
+  function isPdfAttachment(a) {
+    return /\.pdf$/i.test(String(a && a.filename || '')) || /pdf/i.test(String(a && a.mimeType || ''));
+  }
+  function isPoAttachment(a) {
+    return !!a && isPdfAttachment(a) && /(^|[^a-z0-9])po([^a-z]|$)|purchase[\s_-]*order/i.test(String(a.filename || '').replace(/\.pdf$/i, ''));
+  }
+
+  function gmailMoney(s) {
+    var n = Number(String(s == null ? '' : s).replace(/[$,\s]/g, ''));
+    return isFinite(n) ? n : null;
+  }
+
+  var MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  function gmailIsoDay(s) {
+    s = String(s == null ? '' : s);
+    var y, mo, d, m = /(\d{4})-(\d{2})-(\d{2})/.exec(s);
+    if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+    else if ((m = /(\d{1,2})[\/-](\d{1,2})[\/-](\d{4}|\d{2})\b/.exec(s))) { mo = +m[1]; d = +m[2]; y = +m[3]; if (y < 100) y += 2000; }
+    else if ((m = /([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})/.exec(s))) { mo = MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1; d = +m[2]; y = +m[3]; }
+    else return '';
+    if (!(mo >= 1 && mo <= 12 && d >= 1 && d <= 31)) return '';
+    return y + '-' + (mo < 10 ? '0' : '') + mo + '-' + (d < 10 ? '0' : '') + d;
+  }
+
+  // Line items from PDF or body text: "1 DH94 Silicone Hand Grip 4000 EA 2.03 8,120.00". Rows need a SKU-like
+  // token with a digit (or a known SKU code), a quantity and a unit price; everything else is left for Owner.
+  function gmailPoLines(text, knownCodes) {
+    var out = [];
+    String(text == null ? '' : text).split(/\r?\n/).forEach(function (row) {
+      var m = PO_LINE_RE.exec(row);
+      if (!m) return;
+      var code = m[2].replace(/[.,]+$/, '');
+      var known = (knownCodes || []).indexOf(normalizeSkuCode(code)) !== -1;
+      if (!/\d/.test(code) && !known) return;
+      if (/^(total|subtotal|tax|shipping|freight|balance|page)$/i.test(code)) return;
+      var qty = gmailMoney(m[4]), unit = gmailMoney(m[5]);
+      if (!(qty > 0) || unit == null) return;
+      var line = { skuCode: code, description: m[3].trim(), qty: qty, unitPrice: unit };
+      if (m[1]) line.lineNo = +m[1];
+      if (m[6]) line.amount = gmailMoney(m[6]);
+      out.push(line);
+    });
+    return out;
+  }
+
+  // What kind of email this is. Returns { kind } with kind one of: payment-bank, payment-zelle, shipment-pirateship,
+  // shipment-carrier, po, customer-status, or '' (ignore). Only inbound mail. opts.state finds the customer.
+  function classifyGmailEmail(em, opts) {
+    em = em || {};
+    if (em.direction === 'outbound') return { kind: '' };
+    var dom = domainOf(em.from && em.from.email);
+    var name = String(em.from && em.from.name || '');
+    var subj = String(em.subject || '');
+    var blob = subj + '\n' + String(em.snippet || '') + '\n' + String(em.text || '');
+    if ((/(^|\.)bank\.|getbank|bankbank/.test(dom) || /\bbank\b/i.test(name)) && /paid|payment|deposit|received|invoice/i.test(subj + ' ' + (em.snippet || ''))) return { kind: 'payment-bank' };
+    if (/(^|\.)chase\.com$/.test(dom) && /zelle|wire|ach\b/i.test(blob)) return { kind: 'payment-zelle' };
+    if (/(^|\.)pirateship\.com$/.test(dom)) return { kind: 'shipment-pirateship' };
+    if (CARRIER_DOMAINS.some(function (d) { return dom === d || dom.slice(-d.length - 1) === '.' + d; }) && /track|ship|deliver|label/i.test(subj + ' ' + (em.snippet || ''))) return { kind: 'shipment-carrier' };
+    var names = gmailPoNumbers(subj + '\n' + blob);
+    (em.attachments || []).forEach(function (a) { names = names.concat(gmailPoNumbers(String(a.filename || '').replace(/[_.]+/g, ' ')), gmailPoNumbers(a.text)); });
+    if (names.length || (em.attachments || []).some(isPoAttachment)) return { kind: 'po' };
+    var cust = opts && opts.state ? matchPoCustomer(opts.state, { customer: { email: em.from && em.from.email } }).customer : null;
+    if (cust && /\b(received|delivered|shipped|paid|payment|remittance|wire sent|check sent)\b/i.test(subj)) return { kind: 'customer-status', customerId: cust.id };
+    return { kind: '' };
+  }
+
+  // Facts a payment or shipment email hands to the money and shipping flows (ERP-1, ERP-10). No body text is kept.
+  function gmailEventOf(em, kind) {
+    var blob = String(em.subject || '') + '\n' + String(em.snippet || '') + '\n' + String(em.text || '');
+    var amt = /\$\s?(\d[\d,]*(?:\.\d{2})?)/.exec(blob);
+    var inv = /invoice\s*(?:#|no\.?|number)?\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{2,})/i.exec(blob);
+    var trk = /\b(1Z[0-9A-Z]{16}|\d{12,22})\b/.exec(blob);
+    return {
+      id: String(em.mailbox || '') + ':' + String(em.id || ''), kind: kind, messageId: em.id, threadId: em.threadId || '', mailbox: em.mailbox || '',
+      date: em.date || '', from: em.from && em.from.email || '', subject: String(em.subject || '').slice(0, 200),
+      snippet: String(em.snippet || '').slice(0, 200), amount: amt ? gmailMoney(amt[1]) : null,
+      invoice: inv && /\d/.test(inv[1]) ? inv[1] : '', tracking: kind.indexOf('shipment') === 0 && trk ? trk[1] : '',
+      status: 'new', handledBy: null
+    };
+  }
+
+  // Detect a customer PO. Returns { isPo, poNumber, poDate, buyer, lines, reasons, confidence: 'high' | 'low', customerId,
+  // customerName, ambiguous }. High needs a known customer, one PO number from the subject, file name or PDF, and
+  // at least one line with SKU, quantity and unit price. Anything less is low and goes to Owner.
+  function detectGmailPo(em, opts) {
+    opts = opts || {};
+    var state = opts.state || {};
+    var atts = em.attachments || [];
+    var det = { isPo: false, poNumber: '', poDate: '', buyer: '', lines: [], reasons: [], confidence: 'low', customerId: null, customerName: '', ambiguous: false };
+    if (em.direction === 'outbound') return det;
+    var strong = [];
+    function addAll(list) { list.forEach(function (n) { if (!strong.some(function (x) { return normalizePoNumber(x) === normalizePoNumber(n); })) strong.push(n); }); }
+    addAll(gmailPoNumbers(em.subject));
+    atts.forEach(function (a) { addAll(gmailPoNumbers(String(a.filename || '').replace(/[_.]+/g, ' ').replace(/pdf$/i, ''))); });
+    atts.forEach(function (a) { addAll(gmailPoNumbers(a.text)); });
+    var weak = gmailPoNumbers(em.text);
+    det.ambiguous = strong.length > 1;
+    det.poNumber = strong[0] || weak[0] || '';
+    var hasPoFile = atts.some(isPoAttachment);
+    det.isPo = !!det.poNumber || hasPoFile;
+    if (!det.isPo) return det;
+    var body = atts.map(function (a) { return a.text || ''; }).join('\n') + '\n' + String(em.text || '');
+    var dm = /\b(?:po\s*)?(?:order\s*)?date\s*[:\-]?\s*([^\n\r]{4,24})/i.exec(body);
+    det.poDate = dm ? gmailIsoDay(dm[1]) : '';
+    var bm = /\b(?:buyer|purchaser|ordered\s+by)\s*[:\-]\s*([^\n\r]+)/i.exec(body);
+    det.buyer = bm ? bm[1].split(/\s{2,}|\t|\s+(?:phone|email|tel)\b/i)[0].trim().slice(0, 60) : '';
+    var m = state.customers ? matchPoCustomer(state, { customer: { email: em.from && em.from.email } }) : { customer: null, reason: 'No customers loaded' };
+    if (m.customer) { det.customerId = m.customer.id; det.customerName = m.customer.name; }
+    else det.reasons.push(m.reason || 'No customer matches the sender');
+    var known = det.customerId ? (state.skus || []).filter(function (s) { return s.customerId === det.customerId; }).map(function (s) { return normalizeSkuCode(s.code); }) : [];
+    det.lines = gmailPoLines(body, known);
+    if (!det.poNumber) det.reasons.push('PO file found but no PO number');
+    else if (!strong.length) det.reasons.push('PO number only in the email body');
+    if (det.ambiguous) det.reasons.push('More than one PO number: ' + strong.join(', '));
+    if (!det.lines.length) det.reasons.push('No line items read');
+    if (det.customerId && det.poNumber && strong.length === 1 && det.lines.length) det.confidence = 'high';
+    return det;
+  }
+
+  // Today task for Owner, once per key.
+  function addGmailTask(state, key, title, at, extra) {
+    if (!Array.isArray(state.tasks)) state.tasks = [];
+    var have = state.tasks.find(function (t) { return t && t.gmailKey === key; });
+    if (have) return have;
+    var t = Object.assign({
+      id: makeId('t'), title: title, dueDate: pacificDay(at), done: false, dealId: null, entityType: null, entityId: null,
+      bucket: 'tasks-crm-follow-ups', createdAt: at, completedAt: null, quadrant: 'do', today: true, personal: false, urgent: true,
+      delegatedTo: null, decideOption: null, suppressed: false, dismissedAt: null, source: GMAIL_PO_SOURCE, gmailKey: key
+    }, extra || {});
+    state.tasks.push(t);
+    return t;
+  }
+
+  function openDealForCustomer(state, customerId) {
+    var open = (state.deals || []).filter(function (d) {
+      return d && d.customerId === customerId && d.kind !== 'project' && d.type !== 'internal' && d.status !== 'archived' && !d.archived &&
+        !isClosedLead(d) && !isLostLead(state, d);
+    });
+    open.sort(function (a, b) { return String(b.lastActivityAt || b.updatedAt || '').localeCompare(String(a.lastActivityAt || a.updatedAt || '')); });
+    return open[0] || null;
+  }
+
+  // Apply one detected PO to the state (mutates). Idempotent: the same email or the same (customer, PO number) never
+  // makes a second PO. Returns { action: created | duplicate | needs-review | proposal | task | none, poId, dealId, reasons }.
+  function applyGmailPo(state, det, em, opts) {
+    opts = opts || {};
+    ensureArrays(state);
+    var at = opts.at || nowIso();
+    var by = GMAIL_PO_ACTOR;
+    var out = { action: 'none', poId: null, dealId: null, customerId: det.customerId || null, poNumber: normalizePoNumber(det.poNumber), reasons: det.reasons.slice() };
+    if (!det.isPo) return out;
+    var srcTag = 'gmail:' + em.id;
+    var from = em.from && em.from.email || 'unknown sender';
+    function log(action, type, id, field, oldV, newV, detail) {
+      state.changeLog.push({ id: makeId('chg'), at: at, who: by, by: by, actedFor: null, source: GMAIL_PO_SOURCE, action: action, entityType: type,
+        entityId: id || null, field: field || null, oldValue: oldV === undefined ? null : oldV, newValue: newV === undefined ? null : newV, detail: detail });
+    }
+    var cust = det.customerId ? state.customers.find(function (c) { return c.id === det.customerId; }) : null;
+    var poNo = out.poNumber;
+    if (cust && poNo) {
+      var same = state.customerPos.find(function (p) { return p.customerId === cust.id && normalizePoNumber(p.poNumber) === poNo; });
+      if (same) {
+        out.action = 'duplicate';
+        out.poId = same.id;
+        if (!Array.isArray(same.sources)) same.sources = [];
+        if (same.sources.indexOf(srcTag) === -1) {
+          same.sources.push(srcTag);
+          same.updatedAt = at;
+          same.updatedBy = by;
+          log('update', 'po', same.id, 'sources', null, srcTag, 'PO ' + poNo + ' seen again in an email from ' + from + ', nothing else changed');
+        }
+        return out;
+      }
+    }
+    var label = 'PO ' + (poNo || '(no number)') + ' from ' + from;
+    var raw = null;
+    var allSkus = false;
+    if (cust && poNo && det.lines.length) {
+      allSkus = det.lines.every(function (l) { return !!matchPoSku(state, cust.id, l).sku; });
+      if (!allSkus) out.reasons.push('A line SKU code is not one of this customer\'s SKUs');
+    }
+    if (poNo && det.lines.length && (!cust || (det.confidence === 'high' && allSkus))) {
+      raw = {
+        customer: { name: det.customerName || '', email: em.from && em.from.email || '' }, customerId: cust ? cust.id : undefined, poNumber: det.poNumber,
+        poDate: det.poDate, buyer: det.buyer, sources: [srcTag], lines: det.lines.map(function (l) { return { lineNo: l.lineNo, skuCode: l.skuCode, description: l.description, qty: l.qty, unitPrice: l.unitPrice, amount: l.amount }; }),
+        notes: ['Read from an email from ' + from + (em.subject ? ': ' + String(em.subject).slice(0, 120) : '')]
+      };
+      raw.lines.forEach(function (l) { Object.keys(l).forEach(function (k) { if (l[k] === undefined) delete l[k]; }); });
+      if (raw.customerId === undefined) delete raw.customerId;
+    }
+    if (raw) {
+      var res = upsertCustomerPo(state, raw, { by: by, source: GMAIL_PO_SOURCE, at: at, isAdmin: false });
+      out.poId = res.poId || null;
+      out.action = res.action === 'created' ? 'created' : res.action === 'proposal' || res.action === 'proposal-refreshed' ? 'proposal' : res.action === 'unchanged' || res.action === 'updated' ? 'duplicate' : 'none';
+      if (out.action === 'created') {
+        var deal = openDealForCustomer(state, cust.id);
+        if (deal) {
+          markLeadWon(state, deal, { customerId: cust.id, by: by, at: at });
+          var wl = state.changeLog[state.changeLog.length - 1];
+          if (wl && wl.entityId === deal.id) { wl.source = GMAIL_PO_SOURCE; wl.who = by; wl.by = by; wl.detail = (wl.detail || '') + ' (PO ' + poNo + ' received by email)'; }
+          var stageId = 'production-po-received';
+          if (!Array.isArray(state.stages) || !state.stages.length || state.stages.indexOf(stageId) !== -1) {
+            var oldStage = deal.stage;
+            deal.stage = stageId;
+            deal.stageEnteredAt = at;
+            log('stage', 'lead', deal.id, 'stage', oldStage || null, stageId, 'Moved to Production PO received: PO ' + poNo + ' came in by email');
+          }
+          out.dealId = deal.id;
+        }
+        return out;
+      }
+      if (out.action === 'duplicate') return out;
+    }
+    if (cust && poNo && !raw) {
+      // Known customer, but the email is not clear enough: keep the PO as needs-review, lines not trusted.
+      var po = {
+        id: makeId('po'), customerId: cust.id, poNumber: poNo, poDate: det.poDate || '', requiredDate: '', terms: '', buyer: det.buyer || '', shipVia: '', shipTo: '',
+        fileId: null, status: 'needs-review', notes: 'Needs review: ' + (out.reasons.join('; ') || 'low confidence'), lines: [], parsedLines: det.lines,
+        source: GMAIL_PO_SOURCE, sources: [srcTag], createdAt: at, createdBy: by, updatedAt: at, updatedBy: by
+      };
+      state.customerPos.push(po);
+      log('create', 'po', po.id, null, null, poNo, 'Added customer PO ' + poNo + ' for ' + cust.name + ' as needs-review: ' + out.reasons.join('; '));
+      out.action = 'needs-review';
+      out.poId = po.id;
+    } else if (out.action === 'none') {
+      out.action = 'task';
+    }
+    var key = 'gmail-po:' + (out.customerId || domainOf(em.from && em.from.email) || 'unknown') + ':' + (poNo || em.id);
+    addGmailTask(state, key, 'Review PO ' + (poNo || '(number not found)') + ' from ' + (cust ? cust.name : from), at,
+      { poId: out.poId, dealId: null, detail: out.reasons.join('; ') });
+    return out;
+  }
+
   function poSummaryLines(s) {
     var out = [];
     if (s.frozen) return ['Bot writes are frozen. Nothing was imported.'];
@@ -3103,7 +3538,7 @@
     if (!s) return '';
     var low = s.toLowerCase();
     if (LEAD_SOURCE_IDS.indexOf(low) !== -1) return low;
-    if (/e-?mail|gmail|inbox|sales@/.test(low)) return 'email';
+    if (/e-?mail|gmail|inbox|info@/.test(low)) return 'email';
     if (/jotform|web ?form|website|contact form/.test(low)) return 'website';
     if (/referr/.test(low)) return 'referral';
     if (/linkedin/.test(low)) return 'linkedin';
@@ -4142,7 +4577,7 @@
         // Outside attendees' emails. Our own addresses never pick the record.
         var found = [], why = [];
         r.note.persons.forEach(function (p) {
-          if (!p.email || /@matrix\.com$/i.test(p.email)) return;
+          if (!p.email || /@example\.com$/i.test(p.email)) return;
           var pm = matchMeetingEmail(state, p.email);
           if (pm.target) { if (!found.some(function (f) { return f.target === pm.target; })) found.push(pm); }
           else if (!pm.none) why.push(pm.error);
@@ -6579,6 +7014,694 @@
     return { skuId: sku.id, from: from, to: o.stage, changed: true };
   }
 
+  // ---------------------------------------------------------------------
+  // Bot events (issue #148, ERP-3). Bots report facts (a PO came in, an invoice went out); this table is the
+  // one place that says what each fact does to a lead. The POST /events Function and ERP-1 both read it.
+  //   stage:      the stage id the fact moves the lead to (null = no stage move). Only forward along STAGE_ORDER,
+  //               so a late "quote sent" never pulls a lead back; skipped when the stage id does not exist.
+  //   won:        the fact closes the lead as won (po_received), and a won lead always sits on a won stage.
+  //   activity:   counts as contact (lastActivityAt moves).
+  // job_started, shipped and delivered have no stage yet (Owner has not said which); fill the table in when he does.
+  // ---------------------------------------------------------------------
+  var EVENT_SOURCE_DEFAULT = 'events-api';
+  var EVENT_STAGE_ORDER = ['cold-leads', 'inbound-jotform', 'needs-quotation', 'needs-updated-quotation', 'design-prototyping-quote-sent',
+    'follow-up-negotiation', 'invoicing', 'won-tooling-committed', 'production-po-received'];
+  var EVENT_WON_STAGES = ['won-tooling-committed', 'production-po-received'];
+  var EVENT_RULES = {
+    lead_created: { label: 'Lead created', stage: null, activity: false },
+    quote_sent: { label: 'Quote sent', stage: 'design-prototyping-quote-sent', activity: true },
+    followup_sent: { label: 'Follow-up sent', stage: null, activity: true },
+    invoice_sent: { label: 'Invoice sent', stage: 'invoicing', activity: true, awaitingPayment: true },
+    payment_received: { label: 'Payment received', stage: null, activity: true, markPaid: true },
+    po_received: { label: 'PO received', stage: 'production-po-received', activity: true, won: true },
+    job_started: { label: 'Job started', stage: null, activity: true },
+    shipped: { label: 'Shipped', stage: null, activity: true },
+    delivered: { label: 'Delivered', stage: null, activity: true },
+    lost: { label: 'Lost', stage: 'lost', activity: true, lost: true },
+    note: { label: 'Note', stage: null, activity: false },
+    'cost.add': { label: 'Cost added', stage: null, activity: false, cost: true },
+    'shipment.logged': { label: 'Shipment logged', stage: null, activity: true, shipment: true }
+  };
+  var EVENT_TYPES = Object.keys(EVENT_RULES);
+  var EVENT_KEYS_CAP = 100;
+  var EVENT_RECENT_CAP = 500;
+  var EVENT_DAY_MS = 24 * 60 * 60 * 1000;
+
+  function eventErr(status, msg) { var e = new Error(msg); e.status = status; return e; }
+
+  // { kind, id, key } for the first usable evidence id, else null. Idempotency is on type + this key.
+  function eventEvidence(ev) {
+    var evd = ev && ev.evidence && typeof ev.evidence === 'object' ? ev.evidence : null;
+    if (!evd) return null;
+    function text(v) { return typeof v === 'string' ? v.trim() : ''; }
+    if (text(evd.gmailMessageId) && text(evd.gmailMessageId).length <= 200) return { kind: 'gmailMessageId', id: text(evd.gmailMessageId), key: 'gmail:' + text(evd.gmailMessageId) };
+    if (text(evd.bankInvoice) && text(evd.bankInvoice).length <= 200) return { kind: 'bankInvoice', id: text(evd.bankInvoice), key: 'bank:' + text(evd.bankInvoice) };
+    if (text(evd.url) && text(evd.url).length <= 500 && isHttpUrl(text(evd.url))) return { kind: 'url', id: text(evd.url), key: 'url:' + text(evd.url) };
+    return null;
+  }
+
+  function eventStageRank(stage) { return EVENT_STAGE_ORDER.indexOf(stage); }
+
+  function eventStageExists(state, stage) {
+    if ((state.stages || []).indexOf(stage) !== -1) return true;
+    return (state.sections || []).some(function (s) { return s && (s.stages || []).indexOf(stage) !== -1; });
+  }
+
+  // The deal an event is about: dealId, else the customerEmail through contacts (or the lead's own email).
+  function findEventDeal(state, ev) {
+    var deals = (state.deals || []).filter(function (d) { return d && d.kind !== 'project' && !d.archived; });
+    if (ev.dealId) return deals.find(function (d) { return d.id === ev.dealId; }) || null;
+    var mail = String(ev.customerEmail || '').trim().toLowerCase();
+    if (!mail) return null;
+    var ids = (state.contacts || []).filter(function (c) { return c && String(c.email || '').trim().toLowerCase() === mail; }).map(function (c) { return c.id; });
+    var hits = deals.filter(function (d) {
+      if (String(d.contactEmail || d.email && d.email.address || '').trim().toLowerCase() === mail) return true;
+      return ids.some(function (id) { return d.primaryContactId === id || (d.contactIds || []).indexOf(id) !== -1; });
+    });
+    hits.sort(function (a, b) {
+      var oa = isClosedLead(a) ? 1 : 0, ob = isClosedLead(b) ? 1 : 0;
+      return (oa - ob) || String(b.lastActivityAt || b.updatedAt || '').localeCompare(String(a.lastActivityAt || a.updatedAt || ''));
+    });
+    return hits[0] || null;
+  }
+
+  function eventLog(state, ctx, deal, action, field, oldV, newV, detail, evd) {
+    state.changeLog.push({
+      id: makeId('chg'), at: ctx.at, who: ctx.by, by: ctx.by, actedFor: ctx.actedFor || null, source: ctx.botId, action: action,
+      entityType: 'lead', entityId: deal.id, field: field || null, oldValue: oldV === undefined ? null : oldV, newValue: newV === undefined ? null : newV,
+      evidence: evd.key, detail: detail
+    });
+  }
+
+  function eventMoveStage(state, ctx, deal, to, evd, why) {
+    var from = deal.stage || '';
+    if (from === to) return false;
+    deal.stage = to;
+    deal.stageEnteredAt = ctx.at;
+    eventLog(state, ctx, deal, 'stage', 'stage', from || null, to, 'Stage ' + (from || '(none)') + ' to ' + to + ' (' + why + ')', evd);
+    return true;
+  }
+
+  // Applies one event. ev: { type, dealId | customerEmail, at, evidence, payload }. ctx: { by, botId, actedFor, at }.
+  // Throws status 400 (bad event or no evidence), 404 (no such lead) or 409 (not allowed for this lead).
+  // Returns { status: 'applied' | 'duplicate', dealId, type, stageFrom, stageTo, changes, warnings }.
+  function applyEvent(state, ev, ctx) {
+    ctx = ctx || {};
+    ensureArrays(state);
+    ev = ev && typeof ev === 'object' ? ev : {};
+    var rule = Object.prototype.hasOwnProperty.call(EVENT_RULES, ev.type) ? EVENT_RULES[ev.type] : null;
+    if (!rule) throw eventErr(400, 'Unknown event type. Use one of: ' + EVENT_TYPES.join(', '));
+    var evd = eventEvidence(ev);
+    if (!evd) throw eventErr(400, 'Every event needs evidence: evidence.gmailMessageId, evidence.bankInvoice or evidence.url (https)');
+    if (!ev.dealId && !ev.customerEmail) throw eventErr(400, 'Send dealId or customerEmail');
+    var payload = ev.payload && typeof ev.payload === 'object' && !Array.isArray(ev.payload) ? ev.payload : {};
+    var now = ctx.at || nowIso();
+    var when = now;
+    if (ev.at != null && ev.at !== '') {
+      if (typeof ev.at !== 'string' || isNaN(Date.parse(ev.at))) throw eventErr(400, 'at must be an ISO date or time');
+      when = new Date(Date.parse(ev.at)).toISOString();
+    }
+    var by = String(ctx.by || 'bot').toLowerCase();
+    var botId = String(ctx.botId || by || EVENT_SOURCE_DEFAULT).toLowerCase();
+    var c = { at: when, by: by, botId: botId, actedFor: ctx.actedFor || null };
+    var key = ev.type + '|' + evd.key;
+
+    // Idempotent on type + evidence id: the same fact twice changes nothing.
+    var seen = (state.deals || []).find(function (d) { return d && Array.isArray(d.eventKeys) && d.eventKeys.indexOf(key) !== -1; });
+    if (seen) return { status: 'duplicate', dealId: seen.id, type: ev.type, changes: [], warnings: [] };
+
+    var deal = findEventDeal(state, ev);
+    var changes = [], warnings = [], created = false;
+    if (!deal && ev.type === 'lead_created' && payload.lead && typeof payload.lead === 'object') {
+      var up = applyLeadUpserts(state, { leads: [payload] }, { by: by, actedFor: ctx.actedFor || null, at: now, isAdmin: !!ctx.isAdmin, grantSections: ctx.grantSections || null });
+      var r0 = up.summary && up.summary.results && up.summary.results[0];
+      deal = r0 && r0.dealId ? (state.deals || []).find(function (d) { return d.id === r0.dealId; }) : null;
+      if (!deal) throw eventErr(409, 'lead_created: ' + ((r0 && r0.reasons || []).join('; ') || 'the lead was not created'));
+      created = r0.action === 'added';
+      changes.push(created ? 'leadCreated' : 'leadMatched');
+    }
+    if (!deal) throw eventErr(404, ev.dealId ? 'Deal not found: ' + ev.dealId : 'No lead found for customerEmail');
+    var stageFrom = deal.stage || null;
+    var closed = isClosedLead(deal);
+    var wasClosed = closed;
+
+    if (rule.lost && closed) throw eventErr(409, 'lost: this lead is already won');
+    if (rule.won && !closed) {
+      markLeadWon(state, deal, { by: by, at: now });
+      var wl = state.changeLog[state.changeLog.length - 1];
+      if (wl && wl.entityId === deal.id) { wl.source = botId; wl.who = by; wl.by = by; wl.actedFor = c.actedFor; wl.evidence = evd.key; wl.detail = (wl.detail || '') + ' (PO received, reported by ' + botId + ')'; }
+      changes.push('markWon');
+      closed = true;
+    }
+    if (rule.lost) {
+      var reason = String(payload.reason || payload.text || '').trim().slice(0, 300);
+      deal.lostReason = { code: 'other', text: reason || 'Reported by ' + botId, at: when, by: by };
+      changes.push('lostReason');
+    }
+
+    // Stage: the rule's stage (forward only, except lost), and a won lead always sits on a won stage.
+    var target = rule.stage && eventStageExists(state, rule.stage) ? rule.stage : null;
+    if (target && !rule.lost && !rule.won) {
+      var cur = eventStageRank(deal.stage), want = eventStageRank(target);
+      if (closed || (cur !== -1 && cur >= want)) target = null;
+      else if (cur === -1 && deal.stage) target = null; // a stage outside the sales line (production boards, Partner): leave it
+    }
+    if (rule.won && target && eventStageRank(deal.stage) !== -1 && eventStageRank(deal.stage) >= eventStageRank(target)) target = null;
+    if (rule.won && target && wasClosed && eventStageRank(deal.stage) === -1 && deal.stage) target = null; // already won and past the sales line
+    if (!target && closed && EVENT_WON_STAGES.indexOf(deal.stage) === -1) {
+      var onSalesLine = eventStageRank(deal.stage) !== -1 || !deal.stage;
+      var wonStage = rule.won ? rule.stage : EVENT_WON_STAGES[0];
+      if (onSalesLine && eventStageExists(state, wonStage)) target = wonStage;
+    }
+    if (target && eventMoveStage(state, c, deal, target, evd, closed ? 'won always drives the stage' : EVENT_RULES[ev.type].label)) changes.push('setStage:' + target);
+
+    if (rule.awaitingPayment) {
+      var aw = sendLeadToAwaitingPayment(state, deal, { at: when, by: by, source: botId, invoiceRef: evd.kind === 'bankInvoice' ? evd.id : '' });
+      if (aw.length) changes.push('awaitingPayment:' + aw.length);
+    }
+    if (rule.markPaid && evd.kind === 'bankInvoice' && payload.amount != null && payload.paidDate) {
+      try {
+        var paid = applyMarkPaid(state, deal, { bankInvoiceId: evd.id, paidDate: payload.paidDate, amount: payload.amount, by: by, actedFor: c.actedFor, at: when });
+        changes.push(paid.alreadyPaid ? 'alreadyPaid' : 'markPaid');
+      } catch (e) {
+        if (e && (e.status === 400 || e.status === 409)) warnings.push('payment not matched to a charge: ' + e.message); else throw e;
+      }
+    } else if (rule.markPaid) {
+      warnings.push('payment_received without payload.amount and payload.paidDate, or evidence.bankInvoice: recorded on the timeline only');
+    }
+
+    // Timeline, last event, idempotency key, change log.
+    var detailText = String(payload.summary || payload.text || payload.subject || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+    var text = rule.label + (detailText ? ': ' + detailText : '') + ' (' + evd.kind + ' ' + evd.id.slice(0, 80) + ')';
+    if (!Array.isArray(deal.timeline)) deal.timeline = [];
+    var tl = { id: makeId('tl'), type: 'event', eventType: ev.type, text: text, at: when, source: botId, evidence: evd.key };
+    if (evd.kind === 'url') tl.url = evd.id;
+    deal.timeline.push(tl);
+    deal.lastEvent = { type: ev.type, at: when, by: botId, evidence: evd.key };
+    deal.eventKeys = (Array.isArray(deal.eventKeys) ? deal.eventKeys : []).concat([key]).slice(-EVENT_KEYS_CAP);
+    deal.updatedAt = now;
+    if (rule.activity) deal.lastActivityAt = now;
+    else if (ev.type === 'note' && botId === RECONCILE_ACTOR && typeof payload.activityAt === 'string' && !isNaN(Date.parse(payload.activityAt))) {
+      // Nightly reconcile (ERP-4): last activity is the time of the newest email, and never moves backward.
+      var actMs = Date.parse(payload.activityAt);
+      if (!deal.lastActivityAt || Date.parse(deal.lastActivityAt) < actMs) deal.lastActivityAt = new Date(actMs).toISOString();
+    }
+    eventLog(state, c, deal, 'event', 'event', null, ev.type, rule.label + ' reported by ' + botId + (detailText ? ': ' + detailText : ''), evd);
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+
+    if (rule.cost) {
+      var costRec = applyCostEvent(state, ev, deal, c, evd, payload);
+      changes.push('cost:' + costRec.id);
+    }
+
+    // Shipping log (ERP-10): one shipment with a packing list number; covers PO lines and may move the order to Shipped.
+    if (rule.shipment) {
+      var shipRes = applyShipmentEvent(state, ev, deal, c, evd, payload);
+      changes.push('shipment:' + shipRes.shipment.packingListNo);
+      (shipRes.warnings || []).forEach(function (w) { warnings.push(w); });
+    }
+
+    // Orders to cash (ERP-5): the order for this PO takes the step. Never changes the deal stage.
+    var orderRes = applyOrderEvent(state, ev, deal, c, evd, payload, warnings);
+    if (orderRes && orderRes.status === 'applied') changes.push('order:' + orderRes.to);
+
+    // Per-bot activity for the Admin page: last event and the timestamps of the last 24 hours.
+    if (!state.settings || typeof state.settings !== 'object') state.settings = {};
+    var stats = state.settings.eventStats && typeof state.settings.eventStats === 'object' ? state.settings.eventStats : (state.settings.eventStats = {});
+    var st = stats[botId] || (stats[botId] = { total: 0, recent: [] });
+    var cutoff = Date.parse(now) - EVENT_DAY_MS;
+    st.recent = (st.recent || []).filter(function (t) { return Date.parse(t) > cutoff; }).concat([now]).slice(-EVENT_RECENT_CAP);
+    st.total = (Number(st.total) || 0) + 1;
+    st.lastAt = now; st.lastType = ev.type; st.lastDealId = deal.id; st.lastEvidence = evd.key;
+    return { status: 'applied', dealId: deal.id, type: ev.type, stageFrom: stageFrom, stageTo: deal.stage || null, created: created, changes: changes, warnings: warnings, order: orderRes || null };
+  }
+
+  // Rows for the Admin page: one per bot that ever sent an event, newest first. Counts only the last 24 hours.
+  function eventBotRows(state, nowIsoStr) {
+    var stats = (state && state.settings && state.settings.eventStats) || {};
+    var cutoff = Date.parse(nowIsoStr || nowIso()) - EVENT_DAY_MS;
+    return Object.keys(stats).map(function (bot) {
+      var s = stats[bot] || {};
+      return { bot: bot, lastAt: s.lastAt || '', lastType: s.lastType || '', lastDealId: s.lastDealId || '', total: Number(s.total) || 0,
+        last24h: (s.recent || []).filter(function (t) { return Date.parse(t) > cutoff; }).length };
+    }).sort(function (a, b) { return String(b.lastAt).localeCompare(String(a.lastAt)); });
+  }
+
+  // ---------------------------------------------------------------------
+  // Orders to cash (issue #150, ERP-5). One order per customer PO (state.orders, ord_...), a flow of steps
+  // that bot events move forward: PO received, in production, ready to ship, shipped, invoiced, paid, closed.
+  // The order links the PO (poId), the deal, the customer, the SKUs and the PO lines (jobIds = PO line ids,
+  // a line is the job on the Production board). It does not copy PO fields; the only per-line numbers are
+  // the progress counters (qtyShipped, qtyInvoiced, amountPaid). Orders never change deal stages.
+  // Never moves backward without an admin action (adminMoveOrder), which writes a changeLog entry.
+  // ---------------------------------------------------------------------
+  var ORDER_STEPS = ['po_received', 'in_production', 'ready_to_ship', 'shipped', 'invoiced', 'paid', 'closed'];
+  var ORDER_STEP_LABEL = { po_received: 'PO received', in_production: 'In production', ready_to_ship: 'Ready to ship', shipped: 'Shipped', invoiced: 'Invoiced', paid: 'Paid', closed: 'Closed' };
+  // Days an order may sit in a step before it is stuck. state.settings.orderSla overrides per step.
+  var ORDER_SLA_DEFAULT = { po_received: 3, in_production: 30, ready_to_ship: 3, shipped: 1, invoiced: 30, paid: 3 };
+  var ORDER_EVENT_STEP = { po_received: 'po_received', job_started: 'in_production', shipped: 'shipped', invoice_sent: 'invoiced', payment_received: 'paid' };
+  var ORDER_BACKFILL_SOURCE = 'orders-backfill';
+  var ORDER_INVOICE_DUE_MS = 24 * 3600000;
+
+  function orderStepRank(step) { return ORDER_STEPS.indexOf(step); }
+
+  function orderSlaDays(state, step) {
+    var s = state && state.settings && state.settings.orderSla;
+    var v = s && typeof s === 'object' ? Number(s[step]) : NaN;
+    if (!isNaN(v) && v >= 0) return v;
+    return Object.prototype.hasOwnProperty.call(ORDER_SLA_DEFAULT, step) ? ORDER_SLA_DEFAULT[step] : null;
+  }
+
+  function orderSlaMap(state) {
+    var m = {};
+    Object.keys(ORDER_SLA_DEFAULT).forEach(function (k) { m[k] = orderSlaDays(state, k); });
+    return m;
+  }
+
+  function orderLines(order) {
+    if (!order.lines || typeof order.lines !== 'object' || Array.isArray(order.lines)) order.lines = {};
+    return order.lines;
+  }
+
+  function orderSetStep(order, step, at, by, source, evidenceId, slaMap) {
+    if (!order.flow || typeof order.flow !== 'object') order.flow = {};
+    if (!order.flow[step]) order.flow[step] = { at: at, by: by, source: source, evidenceId: evidenceId || null };
+    order.currentStep = step;
+    if (!order.slaDueAt || typeof order.slaDueAt !== 'object') order.slaDueAt = {};
+    var days = slaMap && slaMap[step] != null ? slaMap[step] : ORDER_SLA_DEFAULT[step];
+    if (days != null) order.slaDueAt[step] = new Date(Date.parse(at) + days * 86400000).toISOString();
+    else delete order.slaDueAt[step];
+  }
+
+  // Builds an order record (not added to state). o: { po, deal, at, by, source, step, evidenceId }.
+  function newOrder(state, o) {
+    o = o || {};
+    var po = o.po || null;
+    var at = o.at || nowIso();
+    var skuIds = [], jobIds = [];
+    ((po && po.lines) || []).forEach(function (l) {
+      if (l.skuId && skuIds.indexOf(l.skuId) === -1) skuIds.push(l.skuId);
+      if (l.id) jobIds.push(l.id);
+    });
+    var order = {
+      id: makeId('ord'), poId: po ? po.id : null, dealId: o.deal ? o.deal.id : (o.dealId || null),
+      customerId: po ? po.customerId : (o.deal && o.deal.customerId) || null, skuIds: skuIds, jobIds: jobIds,
+      flow: {}, currentStep: null, slaDueAt: {}, lines: {}, eventKeys: [],
+      source: o.source || 'orders', createdAt: at, createdBy: o.by || 'system', updatedAt: at
+    };
+    orderSetStep(order, o.step || 'po_received', at, o.by || 'system', o.source || 'orders', o.evidenceId || null, orderSlaMap(state));
+    return order;
+  }
+
+  function orderTotals(order, po) {
+    var ls = orderLines(order);
+    var t = { lines: 0, allShipped: true, allInvoiced: true, allPaid: true, anyShipped: false, anyInvoiced: false, anyPaid: false, amount: 0, paid: 0 };
+    ((po && po.lines) || []).forEach(function (l) {
+      var c = ls[l.id] || {};
+      var qty = num(l.qty) || 0, amt = poLineAmount(l);
+      t.lines += 1; t.amount += amt; t.paid += Number(c.amountPaid) || 0;
+      if ((Number(c.qtyShipped) || 0) < qty) t.allShipped = false;
+      if ((Number(c.qtyInvoiced) || 0) < qty) t.allInvoiced = false;
+      if ((Number(c.amountPaid) || 0) < amt - 0.005) t.allPaid = false;
+      if ((Number(c.qtyShipped) || 0) > 0) t.anyShipped = true;
+      if ((Number(c.qtyInvoiced) || 0) > 0) t.anyInvoiced = true;
+      if ((Number(c.amountPaid) || 0) > 0) t.anyPaid = true;
+    });
+    return t;
+  }
+
+  function orderFindLine(poLines, g) {
+    return poLines.find(function (x) { return (g.lineId && x.id === g.lineId) || (g.lineNo != null && g.lineNo !== '' && String(x.lineNo || '') === String(g.lineNo)); });
+  }
+
+  // Applies an event's quantities to the per-line counters. ev: { type, lines: [{lineId|lineNo, qty, amount}], amount }.
+  // No lines sent: shipped and invoice_sent cover every line in full; payment_received spreads ev.amount over lines in order.
+  function orderApplyCounters(order, po, ev, warnings) {
+    var ls = orderLines(order);
+    var poLines = (po && po.lines) || [];
+    function counter(id) { return ls[id] || (ls[id] = { qtyShipped: 0, qtyInvoiced: 0, amountPaid: 0 }); }
+    var given = Array.isArray(ev.lines) ? ev.lines.filter(function (x) { return x && typeof x === 'object'; }) : [];
+    if (ev.type === 'shipped' || ev.type === 'invoice_sent') {
+      var key = ev.type === 'shipped' ? 'qtyShipped' : 'qtyInvoiced';
+      if (!given.length) { poLines.forEach(function (l) { var c = counter(l.id); c[key] = Math.max(c[key] || 0, num(l.qty) || 0); }); return; }
+      given.forEach(function (g) {
+        var l = orderFindLine(poLines, g);
+        var q = num(g.qty);
+        if (!l || q == null || q < 0) { warnings.push('line not matched or qty missing: ' + String(g.lineId || g.lineNo || '?')); return; }
+        var c = counter(l.id);
+        c[key] = Math.min(num(l.qty) || 0, (c[key] || 0) + q);
+      });
+    } else if (ev.type === 'payment_received') {
+      if (given.length) {
+        given.forEach(function (g) {
+          var l = orderFindLine(poLines, g);
+          var a = num(g.amount);
+          if (!l || a == null || a < 0) { warnings.push('payment line not matched or amount missing: ' + String(g.lineId || g.lineNo || '?')); return; }
+          var c = counter(l.id);
+          c.amountPaid = roundCents((c.amountPaid || 0) + a);
+        });
+        return;
+      }
+      var left = num(ev.amount);
+      if (left == null || left <= 0) { warnings.push('payment without an amount: step moved, line totals unchanged'); return; }
+      poLines.forEach(function (l) {
+        if (left <= 0) return;
+        var c = counter(l.id);
+        var room = Math.max(0, poLineAmount(l) - (c.amountPaid || 0));
+        var put = Math.min(room, left);
+        c.amountPaid = roundCents((c.amountPaid || 0) + put);
+        left = roundCents(left - put);
+      });
+      if (left > 0.005) warnings.push('payment is $' + left + ' more than the PO lines');
+    }
+  }
+
+  // Pure step machine. event: { type, at, by, source, evidenceId, lines, amount }. ctx: { po, sla }.
+  // Forward only: an event for an earlier step fills the missing flow entry (late) and leaves currentStep alone.
+  // Returns { status: 'applied' | 'duplicate' | 'ignored', from, to, moved, closed, warnings }.
+  function advanceOrder(order, event, ctx) {
+    ctx = ctx || {};
+    event = event || {};
+    var step = ORDER_EVENT_STEP[event.type];
+    if (!order || !step) return { status: 'ignored', from: order && order.currentStep || null, to: order && order.currentStep || null, moved: false, closed: false, warnings: ['no order step for ' + event.type] };
+    var warnings = [];
+    var at = event.at && !isNaN(Date.parse(event.at)) ? new Date(Date.parse(event.at)).toISOString() : nowIso();
+    var key = event.type + '|' + (event.evidenceId || at);
+    if (!Array.isArray(order.eventKeys)) order.eventKeys = [];
+    if (order.eventKeys.indexOf(key) !== -1) return { status: 'duplicate', from: order.currentStep, to: order.currentStep, moved: false, closed: false, warnings: [] };
+    var from = order.currentStep;
+    if (from === 'closed') warnings.push('order is closed; recorded only');
+    orderApplyCounters(order, ctx.po, event, warnings);
+    var by = event.by || 'bot', source = event.source || 'events-api';
+    var moved = false;
+    if (from !== 'closed' && orderStepRank(step) > orderStepRank(from)) {
+      orderSetStep(order, step, at, by, source, event.evidenceId, ctx.sla);
+      moved = true;
+    } else if (!order.flow[step]) {
+      order.flow[step] = { at: at, by: by, source: source, evidenceId: event.evidenceId || null, late: true };
+    }
+    // Partial flags for the tracker, and closing when everything shipped, invoiced and paid.
+    var t = orderTotals(order, ctx.po);
+    order.partial = { shipped: t.anyShipped && !t.allShipped, invoiced: t.anyInvoiced && !t.allInvoiced, paid: t.anyPaid && !t.allPaid };
+    var closed = false;
+    var done = ctx.po && t.lines ? (t.allShipped && t.allInvoiced && t.allPaid) : (!!order.flow.paid && !!order.flow.shipped);
+    if (from !== 'closed' && done && order.flow.paid) {
+      orderSetStep(order, 'closed', at, by, source, event.evidenceId, ctx.sla);
+      closed = true; moved = true;
+    }
+    order.eventKeys = order.eventKeys.concat([key]).slice(-100);
+    order.updatedAt = at;
+    return { status: 'applied', from: from, to: order.currentStep, moved: moved, closed: closed, warnings: warnings };
+  }
+
+  // Admin only, any direction, reason required, changeLog entry. Flow entries above the new step are kept in order.undone.
+  function adminMoveOrder(state, order, step, ctx) {
+    ctx = ctx || {};
+    ensureArrays(state);
+    if (!ctx.isAdmin) throw eventErr(403, 'Only an admin can move an order by hand');
+    if (orderStepRank(step) === -1) throw eventErr(400, 'Unknown order step. Use one of: ' + ORDER_STEPS.join(', '));
+    var reason = String(ctx.reason || '').trim();
+    if (!reason) throw eventErr(400, 'Say why (reason is required)');
+    var at = ctx.at || nowIso();
+    var by = String(ctx.by || 'admin').toLowerCase();
+    var from = order.currentStep;
+    if (from === step) return { changed: false, from: from, to: step };
+    var back = orderStepRank(step) < orderStepRank(from);
+    if (back) {
+      if (!Array.isArray(order.undone)) order.undone = [];
+      ORDER_STEPS.forEach(function (s) {
+        if (orderStepRank(s) > orderStepRank(step) && order.flow && order.flow[s]) {
+          order.undone.push({ step: s, entry: order.flow[s], undoneAt: at, by: by, reason: reason });
+          delete order.flow[s];
+        }
+      });
+    }
+    if (order.flow && order.flow[step]) delete order.flow[step];
+    orderSetStep(order, step, at, by, 'admin', null, orderSlaMap(state));
+    order.updatedAt = at;
+    state.changeLog.push({
+      id: makeId('chg'), at: at, who: by, by: by, source: 'admin', action: back ? 'order-move-back' : 'order-move', entityType: 'order', entityId: order.id,
+      field: 'currentStep', oldValue: from, newValue: step, detail: 'Order step ' + ORDER_STEP_LABEL[from] + ' to ' + ORDER_STEP_LABEL[step] + ': ' + reason
+    });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return { changed: true, from: from, to: step, back: back };
+  }
+
+  function orderPo(state, order) { return order && order.poId ? (state.customerPos || []).find(function (p) { return p && p.id === order.poId; }) || null : null; }
+
+  function orderLabel(state, order) {
+    var po = orderPo(state, order);
+    var cust = (state.customers || []).find(function (c) { return c && c.id === order.customerId; });
+    if (order.origin === 'invoice') return (cust ? cust.name : 'Customer') + ' invoice ' + (order.invoiceRef || order.billingEntryId || '?');
+    return (cust ? cust.name : 'Customer') + ' PO ' + (po ? po.poNumber : '?');
+  }
+
+  // Create the order for a PO if it has none. Returns { order, created }.
+  function ensureOrderForPo(state, po, o) {
+    ensureArrays(state);
+    if (!Array.isArray(state.orders)) state.orders = [];
+    var have = state.orders.find(function (x) { return x && x.poId === po.id; });
+    if (have) return { order: have, created: false };
+    var order = newOrder(state, Object.assign({}, o, { po: po }));
+    state.orders.push(order);
+    return { order: order, created: true };
+  }
+
+  // The invoice is the order (issue #173): a won deal sold on an invoice with no customer PO. One order per billing
+  // entry (origin 'invoice'), the step follows the billing status (invoiced or paid). No PO record is invented.
+  // Idempotent on billingEntryId. Returns { order, created }.
+  function ensureOrderForInvoice(state, entry, o) {
+    ensureArrays(state);
+    if (!Array.isArray(state.orders)) state.orders = [];
+    o = o || {};
+    var have = state.orders.find(function (x) { return x && x.billingEntryId === entry.id; });
+    if (have) return { order: have, created: false };
+    var at = o.at || nowIso(), by = o.by || 'system', source = o.source || 'orders';
+    var paid = entry.status === 'paid';
+    var evId = entry.invoiceRef || entry.id;
+    var order = newOrder(state, { dealId: o.deal ? o.deal.id : (entry.dealId || null), deal: o.deal || null, at: at, by: by, source: source, step: 'invoiced', evidenceId: evId });
+    order.customerId = (o.deal && o.deal.customerId) || entry.customerId || null;
+    order.origin = 'invoice';
+    order.billingEntryId = entry.id;
+    order.invoiceRef = entry.invoiceRef || null;
+    order.amount = Number(entry.amount) || 0;
+    if (paid) {
+      orderSetStep(order, 'paid', at, by, source, evId, orderSlaMap(state));
+      delete order.slaDueAt.paid; // nothing to ship on an invoice order, so a paid one never counts as stuck
+    }
+    order.updatedBy = by;
+    state.orders.push(order);
+    return { order: order, created: true };
+  }
+
+  function orderLogCreate(state, order, o) {
+    state.changeLog.push({
+      id: makeId('chg'), at: o.at, who: o.by, by: o.by, source: o.source, action: 'create', entityType: 'order', entityId: order.id,
+      field: null, oldValue: null, newValue: order.currentStep, evidence: o.evidence || null,
+      detail: 'Order created for ' + orderLabel(state, order) + ' (' + ORDER_STEP_LABEL[order.currentStep] + ')' + (order.origin === 'invoice' ? ', invoice is the order' : '')
+    });
+  }
+
+  // Called by applyEvent. Finds (or, for po_received, creates) the order and advances it. Never throws and never
+  // touches the deal stage. Returns { orderId, from, to, status } or null; adds to warnings.
+  function applyOrderEvent(state, ev, deal, c, evd, payload, warnings) {
+    if (!ORDER_EVENT_STEP[ev.type]) return null;
+    if (!Array.isArray(state.orders)) state.orders = [];
+    var pos = (state.customerPos || []).filter(function (p) { return p && (!deal.customerId || p.customerId === deal.customerId); });
+    var po = null, order = null;
+    if (payload.orderId) order = state.orders.find(function (x) { return x && x.id === payload.orderId; }) || null;
+    if (!order && payload.poId) po = pos.find(function (p) { return p.id === payload.poId; }) || null;
+    if (!order && !po && payload.poNumber) po = pos.find(function (p) { return normalizePoNumber(p.poNumber) === normalizePoNumber(payload.poNumber); }) || null;
+    if (!order && po) order = state.orders.find(function (x) { return x && x.poId === po.id; }) || null;
+    var asked = !!(payload.orderId || payload.poId || payload.poNumber);
+    if (!order && !po && !asked) {
+      var open = state.orders.filter(function (x) { return x && x.dealId === deal.id && x.currentStep !== 'closed'; });
+      if (open.length === 1) order = open[0];
+      else if (open.length > 1) { warnings.push('order not updated: ' + open.length + ' open orders for this deal, send payload.poNumber or payload.orderId'); return null; }
+      else if (ev.type === 'po_received' && deal.customerId) {
+        var free = pos.filter(function (p) { return !state.orders.some(function (x) { return x && x.poId === p.id; }); });
+        if (free.length === 1) po = free[0];
+      }
+    }
+    if (!order && po && ev.type === 'po_received') {
+      var made = ensureOrderForPo(state, po, { deal: deal, at: c.at, by: c.by, source: c.botId, evidenceId: evd.key });
+      order = made.order;
+      if (made.created) orderLogCreate(state, order, { at: c.at, by: c.by, source: c.botId, evidence: evd.key });
+    }
+    // A deal with no order yet (before the backfill) is normal and silent; naming a PO that is not found is worth a warning.
+    if (!order) { if (asked) warnings.push('no order for ' + String(payload.orderId || payload.poId || 'PO ' + payload.poNumber) + ': no matching customer PO record'); return null; }
+    if (!order.dealId) order.dealId = deal.id;
+    var res = advanceOrder(order, {
+      type: ev.type, at: c.at, by: c.by, source: c.botId, evidenceId: evd.key, lines: payload.lines, amount: payload.amount
+    }, { po: orderPo(state, order), sla: orderSlaMap(state) });
+    res.warnings.forEach(function (w) { warnings.push(w); });
+    if (res.status === 'applied') {
+      state.changeLog.push({
+        id: makeId('chg'), at: c.at, who: c.by, by: c.by, actedFor: c.actedFor || null, source: c.botId, action: res.moved ? 'order-step' : 'order-event', entityType: 'order', entityId: order.id,
+        field: 'currentStep', oldValue: res.from, newValue: res.to, evidence: evd.key,
+        detail: ORDER_STEP_LABEL[ORDER_EVENT_STEP[ev.type]] + ' reported by ' + c.botId + (res.moved ? ': ' + ORDER_STEP_LABEL[res.from] + ' to ' + ORDER_STEP_LABEL[res.to] : '')
+      });
+    }
+    return { orderId: order.id, from: res.from, to: res.to, status: res.status };
+  }
+
+  // Orders stuck past their step SLA, oldest first. Used by Today and by the ERP-4 drift check.
+  // Closed orders never show.
+  function orderStuckItems(state, nowMsArg) {
+    var nowMs = nowMsArg != null ? nowMsArg : Date.now();
+    return (state.orders || []).filter(function (o) { return o && o.currentStep && o.currentStep !== 'closed' && !o.archived; }).map(function (o) {
+      var due = o.slaDueAt && o.slaDueAt[o.currentStep] ? Date.parse(o.slaDueAt[o.currentStep]) : NaN;
+      if (isNaN(due) || due >= nowMs) return null;
+      var days = Math.max(1, Math.floor((nowMs - due) / 86400000));
+      return { orderId: o.id, step: o.currentStep, stepLabel: ORDER_STEP_LABEL[o.currentStep], dueAt: o.slaDueAt[o.currentStep], overdueDays: days,
+        label: orderLabel(state, o), dealId: o.dealId || null, why: ORDER_STEP_LABEL[o.currentStep] + ' is past its limit by ' + days + ' day' + (days === 1 ? '' : 's') };
+    }).filter(Boolean).sort(function (a, b) { return String(a.dueAt).localeCompare(String(b.dueAt)); });
+  }
+
+  // Shipped with nothing invoiced for 24 hours: one Today task "Invoice <customer> <PO>" per order (Matrix never makes
+  // Bank invoices). Works off whatever shipped event exists (flow.shipped.at). Idempotent on the task key. Returns tasks added.
+  function sweepOrderInvoiceTasks(state, o) {
+    o = o || {};
+    ensureArrays(state);
+    if (!Array.isArray(state.tasks)) state.tasks = [];
+    var nowMs = o.nowMs != null ? o.nowMs : Date.now();
+    var at = new Date(nowMs).toISOString();
+    var added = [];
+    (state.orders || []).forEach(function (ord) {
+      if (!ord || ord.archived || ord.currentStep === 'closed' || !ord.flow || !ord.flow.shipped || ord.flow.invoiced) return;
+      var shippedMs = Date.parse(ord.flow.shipped.at);
+      if (isNaN(shippedMs) || nowMs - shippedMs < ORDER_INVOICE_DUE_MS) return;
+      var key = 'order-invoice:' + ord.id;
+      if (state.tasks.some(function (t) { return t && t.orderKey === key; })) return;
+      var t = {
+        id: makeId('t'), title: 'Invoice ' + orderLabel(state, ord), dueDate: pacificDay(at), done: false, dealId: ord.dealId || null,
+        entityType: ord.dealId ? 'lead' : null, entityId: ord.dealId || null, bucket: 'tasks-crm-follow-ups', createdAt: at, completedAt: null,
+        quadrant: 'do', today: true, personal: false, urgent: true, delegatedTo: null, decideOption: null, suppressed: false, dismissedAt: null,
+        source: 'orders', orderKey: key, orderId: ord.id
+      };
+      state.tasks.push(t);
+      added.push(t);
+      state.changeLog.push({
+        id: makeId('chg'), at: at, who: o.by || 'orders', by: o.by || 'orders', source: 'orders', action: 'create', entityType: 'task', entityId: t.id,
+        field: null, oldValue: null, newValue: t.title, detail: 'Today task: shipped over 24 hours ago with no invoice (' + orderLabel(state, ord) + ')'
+      });
+    });
+    // Any other step past its limit: one Today task per order and step (shipped is the invoice task above).
+    orderStuckItems(state, nowMs).forEach(function (s) {
+      if (s.step === 'shipped') return;
+      var skey = 'order-stuck:' + s.orderId + ':' + s.step;
+      if (state.tasks.some(function (t) { return t && t.orderKey === skey; })) return;
+      var ord2 = (state.orders || []).find(function (x) { return x.id === s.orderId; });
+      var t2 = {
+        id: makeId('t'), title: 'Order stuck: ' + s.label + ', ' + s.stepLabel.toLowerCase() + ' for too long', dueDate: pacificDay(at), done: false, dealId: s.dealId,
+        entityType: s.dealId ? 'lead' : null, entityId: s.dealId, bucket: 'tasks-crm-follow-ups', createdAt: at, completedAt: null,
+        quadrant: 'do', today: true, personal: false, urgent: true, delegatedTo: null, decideOption: null, suppressed: false, dismissedAt: null,
+        source: 'orders', orderKey: skey, orderId: ord2 ? ord2.id : s.orderId
+      };
+      state.tasks.push(t2);
+      added.push(t2);
+      state.changeLog.push({
+        id: makeId('chg'), at: at, who: o.by || 'orders', by: o.by || 'orders', source: 'orders', action: 'create', entityType: 'task', entityId: t2.id,
+        field: null, oldValue: null, newValue: t2.title, detail: 'Today task: ' + s.why + ' (' + s.label + ')'
+      });
+    });
+    if (added.length && state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return added;
+  }
+
+  // Backfill orders from existing customer POs. Dry run by default: returns a report and changes nothing.
+  // o: { apply, at, by, snapshot(fn) }. Apply creates one order per PO that has none (source orders-backfill, changeLog
+  // entry each), guarded by settings.ordersBackfillAt. The step is read from the PO's kickoff stage and lines.
+  function backfillOrders(state, o) {
+    o = o || {};
+    ensureArrays(state);
+    var at = o.at || nowIso();
+    var by = o.by || 'orders-backfill';
+    var report = { dryRun: !o.apply, pos: 0, wouldCreate: 0, created: 0, alreadyHave: 0, rows: [], skipped: false };
+    if (o.apply && state.settings.ordersBackfillAt) { report.skipped = true; report.note = 'Already run at ' + state.settings.ordersBackfillAt; return report; }
+    var existing = {};
+    (state.orders || []).forEach(function (x) { if (x && x.poId) existing[x.poId] = true; });
+    var plan = [];
+    state.customerPos.forEach(function (po) {
+      if (!po || !po.id) return;
+      report.pos += 1;
+      if (existing[po.id]) { report.alreadyHave += 1; return; }
+      var ks = poKickoffStage(po);
+      var step = ks === 'closed' || ks === 'shipped' ? 'shipped' : ks === 'in-production' ? 'in_production' : 'po_received';
+      var deal = (state.deals || []).find(function (d) { return d && d.customerId === po.customerId && d.kind !== 'project' && !d.archived && isClosedLead(d); }) || null;
+      plan.push({ po: po, step: step, deal: deal });
+      report.rows.push({ poId: po.id, poNumber: po.poNumber, customerId: po.customerId, step: step, dealId: deal ? deal.id : null, lines: (po.lines || []).length });
+    });
+    report.wouldCreate = plan.length;
+    if (!o.apply) return report;
+    if (typeof o.snapshot === 'function') o.snapshot('before-orders-backfill');
+    if (!Array.isArray(state.orders)) state.orders = [];
+    plan.forEach(function (p) {
+      var when = p.po.poDate && !isNaN(Date.parse(p.po.poDate)) ? new Date(Date.parse(p.po.poDate)).toISOString() : (p.po.createdAt || at);
+      var order = newOrder(state, { po: p.po, deal: p.deal, at: when, by: by, source: ORDER_BACKFILL_SOURCE, step: 'po_received' });
+      // Only the step the PO itself shows, stamped at backfill time (no invented dates, no invented money).
+      if (p.step !== 'po_received') orderSetStep(order, p.step, at, by, ORDER_BACKFILL_SOURCE, null, orderSlaMap(state));
+      if (p.step === 'shipped') {
+        var cl = orderLines(order);
+        (p.po.lines || []).forEach(function (l) { cl[l.id] = { qtyShipped: num(l.qty) || 0, qtyInvoiced: 0, amountPaid: 0 }; });
+      }
+      state.orders.push(order);
+      orderLogCreate(state, order, { at: at, by: by, source: ORDER_BACKFILL_SOURCE });
+      report.created += 1;
+    });
+    state.settings.ordersBackfillAt = at;
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return report;
+  }
+
+  // Board drag of a SKU job (issue #148, SKU DH94 lost two moves on 10/28: the change log kept both, the
+  // SKU document never changed). The move is now three steps: prepare (change the SKU, nothing logged),
+  // then, only after the save is confirmed, commit (SKU event and change log entry); on a failed save,
+  // revert (the SKU goes back exactly as it was). Works for SKUs with no dealId and a null jobPhase.
+  // prepare returns { ok:false, error } | { ok:false, noop:true } | { ok:true, undo }.
+  function skuMovePrepare(state, sku, stage, at) {
+    if (!sku || typeof sku !== 'object' || !sku.id) return { ok: false, error: 'SKU job not found' };
+    if (!stage || stageKindOf(state, stage) !== 'sku') return { ok: false, error: 'SKU jobs stay on Pre-Production and Operations boards' };
+    if ((sku.stage || '') === stage) return { ok: false, noop: true };
+    var when = at || nowIso();
+    var undo = {
+      skuId: sku.id, from: sku.stage || '', to: stage, at: when,
+      prev: {
+        stage: sku.stage, board: sku.board, stageEnteredAt: sku.stageEnteredAt, updatedAt: sku.updatedAt,
+        has: { stage: 'stage' in sku, board: 'board' in sku, stageEnteredAt: 'stageEnteredAt' in sku, updatedAt: 'updatedAt' in sku }
+      }
+    };
+    setSkuStage(state, sku, stage, when);
+    sku.updatedAt = when;
+    return { ok: true, undo: undo };
+  }
+
+  function skuMoveRevert(state, undo) {
+    var sku = (state.skus || []).find(function (k) { return k && k.id === undo.skuId; });
+    // Only undo our own change: a reload from the cloud may already have replaced the SKU.
+    if (!sku || sku.stage !== undo.to || sku.stageEnteredAt !== undo.at) return false;
+    ['stage', 'board', 'stageEnteredAt', 'updatedAt'].forEach(function (f) {
+      if (undo.prev.has[f]) sku[f] = undo.prev[f]; else delete sku[f];
+    });
+    return true;
+  }
+
+  // o: { by, source, text }. Call only once the save of the new stage is confirmed.
+  function skuMoveCommit(state, undo, o) {
+    o = o || {};
+    ensureArrays(state);
+    var by = o.by || 'user';
+    pushSkuEvent(state, {
+      id: makeId('sev'), skuId: undo.skuId, at: undo.at, who: by, type: 'stage',
+      text: o.text || ('Stage: ' + (undo.from || 'not on a board') + ' to ' + undo.to), data: { from: undo.from, to: undo.to }
+    });
+    state.changeLog.push({
+      id: makeId('chg'), at: undo.at, who: by, by: by, source: o.source || 'human', action: 'move', entityType: 'sku', entityId: undo.skuId,
+      field: 'stage', oldValue: undo.from || null, newValue: undo.to, detail: 'Stage ' + (undo.from || '(none)') + ' to ' + undo.to
+    });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+  }
+
   // Totals by status, void entries left out. Sums in cents.
   function billingTotals(entries) {
     var cents = { unbilled: 0, invoiced: 0, paid: 0 };
@@ -6615,6 +7738,623 @@
   function billingRefUrl(ref) {
     var r = String(ref || '').replace(/\s+/g, '').toUpperCase();
     return /^1Z[0-9A-Z]{16}$/.test(r) ? 'https://www.ups.com/track?tracknum=' + r : '';
+  }
+
+  // ---------------------------------------------------------------------
+  // Bank sync (issue #146, ERP-1). Bank has no invoice webhooks, so the nightly reconcile (and the admin "Sync Bank"
+  // button, and a Gmail push from a bank.com sender) fetches the invoice list once, read only, and lines Billing up with
+  // it. planBankSync is pure: it never changes the state. applyBankSync writes the plan (audited, source bank-sync).
+  // Rules: skip Draft; match by invoice_number (bankInvoiceId / invoiceRef, case-insensitive) then externalId; only move
+  // forward (a paid entry never goes back, paidAmount never goes down); a canceled invoice voids the entry unless it
+  // is paid or has a payment; a new invoice needs an unambiguous customer and deal, else it goes to review. Deal stage
+  // effects (paid invoice marks the deal won) are the reconcile rules, run right after in the same pass.
+  // ---------------------------------------------------------------------
+  var BANK_ACTOR = 'bank-sync';
+  var BANK_PAID_SLACK = 1.0; // amount_due up to $1.00 counts as paid in full
+
+  function bankNum(v) { var n = roundCents(v); return n == null ? 0 : n; }
+  function bankKey(v) { return String(v == null ? '' : v).trim().toLowerCase(); }
+  function bankPrefix(inv) { return bankKey(inv).split('-')[0]; }
+
+  function bankCategory(name) {
+    var s = String(name || '').toLowerCase();
+    if (/ship|freight|fedex|ups\b|dhl/.test(s)) return 'shipping';
+    if (/tool|mold|mould/.test(s)) return 'tooling';
+    if (/design|dfm/.test(s)) return 'design';
+    if (/proto/.test(s)) return 'prototype';
+    if (/deposit|\bpo\b/.test(s)) return 'deposit';
+    return 'other';
+  }
+
+  function bankEntryRef(e) { return bankKey(e.bankInvoiceId || e.invoiceRef); }
+
+  function bankEntriesFor(state, invNo) {
+    var k = bankKey(invNo);
+    var byRef = (state.billingEntries || []).filter(function (e) { return e && bankEntryRef(e) === k; });
+    if (byRef.length) return byRef;
+    return (state.billingEntries || []).filter(function (e) { return e && String(e.externalId || '').toLowerCase().indexOf('bank:' + k + ':') === 0; });
+  }
+
+  function bankFindCustomer(state, inv, bankCustomers) {
+    var ids = {};
+    var pre = bankPrefix(inv.invoice_number);
+    (state.billingEntries || []).forEach(function (e) {
+      if (e && e.customerId && bankEntryRef(e) && bankPrefix(bankEntryRef(e)) === pre) ids[e.customerId] = true;
+    });
+    var list = Object.keys(ids);
+    if (list.length === 1) return { id: list[0], by: 'prefix' };
+    if (list.length > 1) return { error: 'Invoice prefix ' + pre + ' is on several customers' };
+    var byBank = (state.customers || []).filter(function (c) { return c && c.bankCustomerId && c.bankCustomerId === inv.customer_id; });
+    if (byBank.length === 1) return { id: byBank[0].id, by: 'bankCustomerId' };
+    if (byBank.length > 1) return { error: 'Several customers carry Bank customer ' + inv.customer_id };
+    var mc = (bankCustomers || []).find(function (c) { return c && c.id === inv.customer_id; });
+    var email = bankKey(mc && mc.email);
+    if (email) {
+      var hit = {};
+      (state.customers || []).forEach(function (c) { if (c && bankKey(c.email) === email) hit[c.id] = true; });
+      (state.contacts || []).forEach(function (p) { if (p && p.customerId && bankKey(p.email) === email) hit[p.customerId] = true; });
+      var h = Object.keys(hit);
+      if (h.length === 1) return { id: h[0], by: 'email' };
+      if (h.length > 1) return { error: 'Bank customer email matches several customers' };
+    }
+    return { error: 'No customer matches this invoice' };
+  }
+
+  function bankFindDeal(state, customerId) {
+    var deals = (state.deals || []).filter(function (d) { return d && d.kind !== 'project' && !d.archived && d.customerId === customerId; });
+    var holding = deals.filter(function (d) {
+      return (state.billingEntries || []).some(function (e) { return e && !e.voided && e.dealId === d.id && bankEntryRef(e); });
+    });
+    if (holding.length === 1) return { deal: holding[0] };
+    if (holding.length > 1) return { error: 'Several deals already hold Bank invoices' };
+    var live = deals.filter(function (d) { return isClosedLead(d) || (d.status !== 'lost' && d.stage !== 'lost' && !isClosedLead(d)); });
+    if (live.length === 1) return { deal: live[0] };
+    return { error: live.length ? 'Several open or won deals' : 'No open or won deal' };
+  }
+
+  // invoices: Bank GET /billing/invoices (bare array). bankCustomers: GET /billing/customers.
+  // Returns { fetched, updates, creates, voids, unmatched, unchanged, skipped }.
+  function planBankSync(invoices, bankCustomers, state, o) {
+    o = o || {};
+    var at = o.at || nowIso();
+    var today = pacificDay(at);
+    var plan = { fetched: 0, updates: [], creates: [], voids: [], unmatched: [], unchanged: 0, skipped: 0 };
+    (Array.isArray(invoices) ? invoices : []).forEach(function (inv) {
+      plan.fetched += 1;
+      if (!inv || typeof inv !== 'object') { plan.skipped += 1; return; }
+      var invNo = String(inv.invoice_number == null ? '' : inv.invoice_number).trim();
+      var st = String(inv.status || '').trim().toLowerCase();
+      if (!invNo || st === 'draft') { plan.skipped += 1; return; }
+      var amount = bankNum(inv.amount), paid = bankNum(inv.amount_paid);
+      var due = inv.amount_due != null ? bankNum(inv.amount_due) : Math.max(0, Math.round((amount - paid) * 100) / 100);
+      var isPaid = st === 'paid' || (amount > 0 && due <= BANK_PAID_SLACK && st !== 'canceled' && st !== 'expired');
+      var isVoid = st === 'canceled' || st === 'expired';
+      var info = { invoice: invNo, name: String(inv.name || ''), amount: amount };
+      var matches = bankEntriesFor(state, invNo);
+      if (matches.length > 1) { plan.unmatched.push(Object.assign({ reason: 'Several Billing entries carry this invoice number' }, info)); return; }
+      if (matches.length === 1) {
+        var e = matches[0];
+        if (e.voided) { plan.unchanged += 1; return; }
+        if (isVoid) {
+          if (e.status === 'paid' || bankNum(e.paidAmount) > 0) { plan.unmatched.push(Object.assign({ reason: 'Canceled in Bank but Matrix has a payment on it', entryId: e.id }, info)); return; }
+          plan.voids.push({ entryId: e.id, invoice: invNo });
+          return;
+        }
+        var set = {};
+        var curPaid = bankNum(e.paidAmount);
+        if (isPaid) {
+          if (e.status !== 'paid') set.status = 'paid';
+          var np = Math.max(paid, curPaid);
+          if (np !== curPaid || e.status !== 'paid') set.paidAmount = np;
+          if (!e.paidAt) set.paidAt = isIsoDay(String(inv.paid_at || '').slice(0, 10)) ? String(inv.paid_at).slice(0, 10) : today;
+        } else {
+          if (e.status === 'unbilled') { set.status = 'invoiced'; set.invoiceRef = invNo; set.invoicedAt = isIsoDay(inv.invoice_date) ? inv.invoice_date : today; }
+          if (paid > curPaid && e.status !== 'paid') set.paidAmount = paid;
+          if (e.status !== 'paid' && curPaid === 0 && paid === 0 && amount > 0 && cents(amount) !== cents(e.amount)) set.amount = amount;
+        }
+        if (e.status !== 'paid' && !isPaid && isIsoDay(inv.due_date) && inv.due_date !== (e.dueDate || '')) set.dueDate = inv.due_date;
+        if (!e.bankInvoiceId) set.bankInvoiceId = invNo;
+        if (Object.keys(set).length) plan.updates.push({ entryId: e.id, invoice: invNo, set: set });
+        else plan.unchanged += 1;
+        return;
+      }
+      // Not in Matrix yet.
+      if (isVoid) { plan.skipped += 1; return; }
+      if (!(amount > 0)) { plan.unmatched.push(Object.assign({ reason: 'Amount is zero' }, info)); return; }
+      var cust = bankFindCustomer(state, inv, bankCustomers);
+      if (cust.error) { plan.unmatched.push(Object.assign({ reason: cust.error }, info)); return; }
+      var dl = bankFindDeal(state, cust.id);
+      if (dl.error) { plan.unmatched.push(Object.assign({ reason: dl.error, customerId: cust.id }, info)); return; }
+      plan.creates.push({
+        invoice: invNo, customerId: cust.id, matchedBy: cust.by, bankCustomerId: inv.customer_id || '', dealId: dl.deal.id,
+        fields: {
+          customerId: cust.id, dealId: dl.deal.id, date: isIsoDay(inv.invoice_date) ? inv.invoice_date : today, description: String(inv.name || '').trim() || ('Bank invoice ' + invNo),
+          amount: amount, category: bankCategory(inv.name), dueDate: isIsoDay(inv.due_date) ? inv.due_date : ''
+        },
+        status: isPaid ? 'paid' : 'invoiced', paidAmount: isPaid ? paid : paid, paidAt: isPaid ? (isIsoDay(String(inv.paid_at || '').slice(0, 10)) ? String(inv.paid_at).slice(0, 10) : today) : ''
+      });
+    });
+    return plan;
+  }
+
+  // Writes the plan into the state. Every change sets updatedAt / updatedBy and logs to changeLog (source bank-sync,
+  // evidence bank:<invoice_number>). Unmatched invoices become one de-duplicated review task each. Returns the counts.
+  function applyBankSync(state, plan, o) {
+    o = o || {};
+    var at = o.at || nowIso();
+    var date = pacificDay(at);
+    ensureArrays(state);
+    if (!Array.isArray(state.tasks)) state.tasks = [];
+    var counts = { fetched: plan.fetched, updated: 0, created: 0, voided: 0, unmatched: plan.unmatched.length };
+    function log(entityType, id, action, detail, inv) {
+      state.changeLog.push({ id: makeId('chg'), at: at, who: BANK_ACTOR, by: BANK_ACTOR, actedFor: null, source: BANK_ACTOR, action: action, entityType: entityType, entityId: id,
+        field: null, oldValue: null, newValue: null, detail: detail, evidence: 'bank:' + inv });
+    }
+    plan.updates.forEach(function (u) {
+      var e = findBillingEntry(state, u.entryId);
+      if (!e) return;
+      var parts = [];
+      Object.keys(u.set).forEach(function (k) { parts.push(k + ' ' + (e[k] == null ? '' : e[k]) + ' to ' + u.set[k]); e[k] = u.set[k]; });
+      e.updatedAt = at; e.updatedBy = BANK_ACTOR;
+      counts.updated += 1;
+      log('billing', e.id, 'billing', 'Bank sync, invoice ' + u.invoice + ': ' + parts.join(', '), u.invoice);
+    });
+    plan.creates.forEach(function (c) {
+      var r = addBillingEntry(state, c.fields, { by: BANK_ACTOR, at: at });
+      if (r.error) { counts.unmatched += 1; plan.unmatched.push({ invoice: c.invoice, name: c.fields.description, amount: c.fields.amount, reason: r.error }); return; }
+      var e = r.entry;
+      e.externalId = 'bank:' + bankKey(c.invoice) + ':' + c.dealId;
+      e.bankInvoiceId = c.invoice; e.invoiceRef = c.invoice; e.invoicedAt = c.fields.date; e.status = c.status;
+      if (c.paidAmount) e.paidAmount = c.paidAmount;
+      if (c.paidAt) e.paidAt = c.paidAt;
+      e.updatedBy = BANK_ACTOR;
+      var cu = (state.customers || []).find(function (x) { return x && x.id === c.customerId; });
+      if (cu && c.bankCustomerId && !cu.bankCustomerId) { cu.bankCustomerId = c.bankCustomerId; cu.updatedAt = at; }
+      counts.created += 1;
+      log('billing', e.id, 'billing', 'Bank sync added invoice ' + c.invoice + ', ' + e.amount.toFixed(2) + ', ' + e.status, c.invoice);
+    });
+    plan.voids.forEach(function (v) {
+      var r = voidBillingEntry(state, v.entryId, 'Canceled in Bank', { by: BANK_ACTOR, at: at });
+      if (r.error) return;
+      counts.voided += 1;
+      log('billing', v.entryId, 'billing', 'Bank sync voided invoice ' + v.invoice + ': Canceled in Bank', v.invoice);
+    });
+    plan.unmatched.forEach(function (u) {
+      var key = 'bank_unmatched:' + bankKey(u.invoice);
+      if (state.tasks.some(function (t) { return t && t.driftKey === key; })) return;
+      var f = { key: key, rule: 'bank_unmatched', label: 'Bank invoice needs a look', dealId: null, fix: null,
+        text: 'Bank invoice ' + u.invoice + (u.name ? ' (' + u.name + ')' : '') + ', $' + (Number(u.amount) || 0).toFixed(2) + ': ' + u.reason + '. Add or match it in Billing.' };
+      var t = reconcileDriftTask(f, at, date);
+      t.source = 'reconcile';
+      state.tasks.push(t);
+      log('task', t.id, 'create', 'Review task for Bank invoice ' + u.invoice, u.invoice);
+    });
+    if (state.changeLog.length > ENRICH_LOG_CAP) state.changeLog = state.changeLog.slice(state.changeLog.length - ENRICH_LOG_CAP);
+    return counts;
+  }
+
+  function runBankSync(state, invoices, bankCustomers, o) {
+    var plan = planBankSync(invoices, bankCustomers, state, o);
+    return { plan: plan, counts: applyBankSync(state, plan, o) };
+  }
+
+  // ---------------------------------------------------------------------
+  // Nightly reconcile (issue #149, ERP-4). A safety net for what the event-driven syncs missed. Pure rules:
+  // reconcileFindings reads the state (plus the Gmail thread index and watch status the Function passes in) and
+  // lists drift. Clear-cut drift is fixed through the ERP-3 applyEvent path (source "reconcile"); everything else
+  // becomes a Today "Drift" task the owner accepts or rejects. Never deletes, never writes to Bank, never touches
+  // mail. Without Bank, billingEntries, POs, orders and the Gmail index are the facts.
+  // ---------------------------------------------------------------------
+  var RECONCILE_ACTOR = 'reconcile';
+  var RECONCILE_WATCH_WARN_MS = 48 * 3600000;
+  var RECONCILE_URL_BASE = 'https://YOUR-PROJECT-ID.web.app/#reconcile/';
+  // Most auto-fixes one night may write for the new rules (issue #173). Over it the rest stay flags, so a bad rule
+  // can never mass-write. Event-path fixes that existed before (stage, invoice, Gmail activity) are not capped.
+  var RECONCILE_AUTOFIX_CAP = 40;
+  var RECONCILE_CAPPED_RULES = ['won_billed_no_po', 'po_without_order', 'paid_deal_open', 'sku_behind_po_line'];
+
+  function reconcileOpenDeal(d) {
+    return !!d && d.kind !== 'project' && !d.archived && !isClosedLead(d) && d.status !== 'lost' && d.stage !== 'lost';
+  }
+
+  function reconcileDealLabel(d) { return String(d.company || d.title || d.id); }
+
+  // o: { nowMs, threads: [emailThreads docs], integrations: [{ mailbox, watchExpiration, watchError, refreshToken }] }.
+  // Returns { checked, findings: [{ key, rule, label, text, dealId, auto, fix, task }], watches: [{ mailbox, expiresAt }] }.
+  // fix: { kind: 'event', event: { type, payload, evidence?, at? } } | { kind: 'markWon' } | { kind: 'setStage', stage }
+  //      | { kind: 'poLineStatus', poId, lineId, status } | { kind: 'ensureOrder', poId } | null (flag only).
+  function reconcileFindings(state, o) {
+    o = o || {};
+    ensureArrays(state);
+    var nowMs = o.nowMs != null ? o.nowMs : Date.now();
+    var out = [];
+    var deals = (state.deals || []).filter(function (d) { return d && d.kind !== 'project' && !d.archived; });
+    var dealById = {};
+    deals.forEach(function (d) { dealById[d.id] = d; });
+    var liveBilling = (state.billingEntries || []).filter(function (e) { return e && !e.voided; });
+    var pos = (state.customerPos || []).filter(function (p) { return p && p.id; });
+    var orders = (state.orders || []).filter(function (x) { return x && !x.archived; });
+    var checked = deals.length + liveBilling.length + pos.length + orders.length + liveLabels(state).length;
+    function add(rule, label, d, extra, text) {
+      var keyPart = extra.keyPart || (d && d.id) || '';
+      var f = { key: rule + ':' + keyPart, rule: rule, label: label, text: text, dealId: d ? d.id : null, auto: false, fix: null, task: true };
+      Object.keys(extra).forEach(function (k) { if (k !== 'keyPart') f[k] = extra[k]; });
+      out.push(f);
+    }
+
+    // 1. Won, but still on a CRM stage. A won lead always sits on a won stage (same rule as applyEvent). Auto.
+    deals.forEach(function (d) {
+      if (!isClosedLead(d) || EVENT_WON_STAGES.indexOf(d.stage) !== -1) return;
+      var onSalesLine = eventStageRank(d.stage) !== -1 || !d.stage;
+      if (!onSalesLine || !eventStageExists(state, EVENT_WON_STAGES[0])) return;
+      add('won_wrong_stage', 'Won in a CRM stage', d, { auto: true, fix: { kind: 'event', event: { type: 'note', payload: { summary: 'Reconcile: won lead moved to a won stage' } } } },
+        reconcileDealLabel(d) + ' is won but sits on ' + (d.stage || 'no stage') + '. Move to won.');
+    });
+
+    // 2. Invoiced in Billing, deal still earlier than Invoicing. Auto (invoice_sent only moves forward).
+    // 3. Paid in Billing, deal still open. Flag: accept marks it won.
+    var seenInv = {}, seenPaid = {};
+    liveBilling.forEach(function (e) {
+      var d = e.dealId ? dealById[e.dealId] : null;
+      if (!d || !reconcileOpenDeal(d)) return;
+      if (e.status === 'invoiced' && !seenInv[d.id]) {
+        var rk = eventStageRank(d.stage);
+        if (rk !== -1 && rk < eventStageRank('invoicing')) {
+          seenInv[d.id] = true;
+          var ref = String(e.invoiceRef || '').trim();
+          add('invoiced_not_invoicing', 'Invoice open, deal not in Invoicing', d, { keyPart: d.id + ':' + e.id, auto: !!ref && eventStageExists(state, 'invoicing'),
+            fix: ref ? { kind: 'event', event: { type: 'invoice_sent', evidence: { bankInvoice: ref }, payload: { summary: 'Reconcile: invoice ' + ref + ' is open in Billing' } } } : null },
+            reconcileDealLabel(d) + ' has an open invoice' + (ref ? ' (' + ref + ')' : '') + ' but is on ' + (d.stage || 'no stage') + '.');
+        }
+      }
+      if (e.status === 'paid' && !seenPaid[d.id]) {
+        seenPaid[d.id] = true;
+        // Auto when this paid entry is the only thing tying an open deal to a sale: exactly one open deal carries this entry.
+        var paidDeals = !d.customerId || deals.filter(function (x) { return x.customerId === d.customerId && reconcileOpenDeal(x); }).length === 1;
+        add('paid_deal_open', 'Paid invoice, deal still open', d, { keyPart: d.id + ':' + e.id, auto: paidDeals, fix: { kind: 'markWon', billingEntryId: e.id, invoiceRef: e.invoiceRef || '' } },
+          reconcileDealLabel(d) + ' has a paid charge (' + (e.invoiceRef || e.description || e.id) + ') but the deal is still open. Mark won?');
+      }
+    });
+
+    // 4. PO on file, customer has no won deal. One open deal: accept marks it won. Several: flag only.
+    pos.forEach(function (po) {
+      if (!po.customerId || po.status === 'cancelled') return;
+      var mine = deals.filter(function (d) { return d.customerId === po.customerId; });
+      if (!mine.length || mine.some(isClosedLead)) return;
+      var open = mine.filter(reconcileOpenDeal);
+      if (!open.length) return;
+      var d = open.length === 1 ? open[0] : null;
+      var who = (state.customers || []).find(function (c) { return c && c.id === po.customerId; });
+      add('po_deal_not_won', 'PO on file, deal not won', d, { keyPart: po.id, fix: d ? { kind: 'markWon' } : null },
+        'PO ' + (po.poNumber || po.id) + ' is on file for ' + (who ? who.name : po.customerId) + ' but no deal is won' + (d ? '.' : ' (' + open.length + ' open deals, pick one).'));
+    });
+
+    // 4b. PO on file, no order for it. Accept creates the order.
+    pos.forEach(function (po) {
+      if (po.status === 'closed' || po.status === 'cancelled' || orders.some(function (x) { return x.poId === po.id; })) return;
+      var who = (state.customers || []).find(function (c) { return c && c.id === po.customerId; });
+      add('po_without_order', 'PO without an order', null, { keyPart: po.id, auto: true, fix: { kind: 'ensureOrder', poId: po.id } },
+        'PO ' + (po.poNumber || po.id) + (who ? ' (' + who.name + ')' : '') + ' has no order in the cash flow.');
+    });
+
+    // 4c. Won and billed, but no PO at all for the customer: the invoice is the order (issue #173). One auto fix
+    // per invoiced or paid entry that has no order yet. No customer means a flag (nothing to attach the order to).
+    deals.forEach(function (d) {
+      if (!isClosedLead(d)) return;
+      if (d.customerId && pos.some(function (p) { return p.customerId === d.customerId; })) return;
+      liveBilling.forEach(function (e) {
+        if (e.dealId !== d.id || (e.status !== 'invoiced' && e.status !== 'paid')) return;
+        if (orders.some(function (x) { return x.billingEntryId === e.id; })) return;
+        if (!d.customerId) {
+          add('won_billed_no_po', 'Won and billed, no customer', d, { keyPart: d.id + ':' + e.id }, reconcileDealLabel(d) + ' is won and billed but has no customer, so no order can be made.');
+          return;
+        }
+        add('won_billed_no_po', 'Invoice is the order', d, { keyPart: d.id + ':' + e.id, auto: true, fix: { kind: 'ensureOrderForInvoice', billingEntryId: e.id } },
+          reconcileDealLabel(d) + ' is won and billed (' + (e.invoiceRef || e.id) + ') with no PO. The invoice becomes the order.');
+      });
+    });
+
+    // 5. PO line still open although the order shows it fully shipped.
+    pos.forEach(function (po) {
+      var ord = orders.find(function (x) { return x.poId === po.id; });
+      if (!ord || !ord.lines) return;
+      (po.lines || []).forEach(function (l) {
+        var st = l.status || 'open';
+        if (st !== 'open' && st !== 'in_production') return;
+        var q = num(l.qty) || 0, c = ord.lines[l.id];
+        if (q > 0 && c && (Number(c.qtyShipped) || 0) >= q) {
+          add('po_line_shipped_open', 'PO line open, shipments cover it', ord.dealId ? dealById[ord.dealId] || null : null, { keyPart: po.id + ':' + l.id, fix: { kind: 'poLineStatus', poId: po.id, lineId: l.id, status: 'shipped' } },
+            'PO ' + (po.poNumber || po.id) + ' line ' + (l.lineNo || l.id) + ' is ' + st + ' but shipments cover all ' + q + '.');
+        }
+      });
+    });
+
+    // 6. A newer Gmail message than the deal's last activity. Auto: an activity event at the message time.
+    var newest = {};
+    (o.threads || []).forEach(function (t) {
+      var ms = Date.parse(t && t.lastMessageAt);
+      if (isNaN(ms)) return;
+      (t.dealIds || []).forEach(function (id) {
+        if (!newest[id] || ms > newest[id].ms) newest[id] = { ms: ms, at: new Date(ms).toISOString(), mid: (t.messageIds && t.messageIds.length ? t.messageIds[t.messageIds.length - 1] : 'thread:' + t.id) };
+      });
+    });
+    deals.forEach(function (d) {
+      var n = newest[d.id];
+      if (!n) return;
+      var last = Date.parse(d.lastActivityAt || '');
+      if (!isNaN(last) && last >= n.ms) return;
+      add('gmail_newer', 'Gmail newer than last activity', d, { keyPart: d.id + ':' + n.at.slice(0, 10), auto: true,
+        fix: { kind: 'event', event: { type: 'note', at: n.at, evidence: { gmailMessageId: n.mid }, payload: { activityAt: n.at, summary: 'Reconcile: newest email is ' + n.at.slice(0, 10) } } } },
+        reconcileDealLabel(d) + ' has an email from ' + n.at.slice(0, 10) + ', newer than its last activity.');
+    });
+
+    // 7. SKU job behind its PO line (line is in production or later, job still on Pre-Production).
+    pos.forEach(function (po) {
+      (po.lines || []).forEach(function (l) {
+        var st = l.status || 'open';
+        if (!l.skuId || (st !== 'in_production' && st !== 'shipped' && st !== 'closed')) return;
+        var k = (state.skus || []).find(function (x) { return x && x.id === l.skuId; });
+        if (!k || !skuOnPreProduction(state, k)) return;
+        var toStage = poStageAt(state, PO_LINE_STATUSES.indexOf(st));
+        var forward = !!toStage && stageKindOf(state, toStage) === 'po-line';
+        add('sku_behind_po_line', 'SKU job behind its PO line', k.dealId ? dealById[k.dealId] || null : null, { keyPart: po.id + ':' + l.id, auto: forward, fix: forward ? { kind: 'moveSku', skuId: k.id, stage: toStage } : null },
+          (k.name || k.id) + ' is still on Pre-Production but PO ' + (po.poNumber || po.id) + ' line ' + (l.lineNo || l.id) + ' is ' + st + '.');
+      });
+    });
+
+    // 8. Lost write: the last logged stage move of a lead does not match the lead (ERP-3B).
+    var lastMove = {};
+    (state.changeLog || []).forEach(function (c) {
+      if (c && c.entityType === 'lead' && c.action === 'stage' && c.field === 'stage' && c.newValue) lastMove[c.entityId] = c;
+    });
+    deals.forEach(function (d) {
+      var c = lastMove[d.id];
+      if (!c || d.stage === c.newValue || !eventStageExists(state, c.newValue)) return;
+      add('lost_write', 'Logged move not in the data', d, { keyPart: d.id + ':' + c.id, fix: { kind: 'setStage', stage: c.newValue } },
+        reconcileDealLabel(d) + ' was moved to ' + c.newValue + ' (' + String(c.at || '').slice(0, 10) + ') but sits on ' + (d.stage || 'no stage') + '.');
+    });
+
+    // 9. Orders stuck past their step limit. Today already gets a task per order (sweepOrderInvoiceTasks).
+    orderStuckItems(state, nowMs).forEach(function (s) {
+      out.push({ key: 'order_stuck:' + s.orderId + ':' + s.step, rule: 'order_stuck', label: 'Order stuck', text: s.label + ': ' + s.why, dealId: s.dealId, auto: false, fix: null, task: false });
+    });
+
+    // 10. Shipping label unbilled for more than 14 days (issue #178). Flag only: a person bills it and marks it billed.
+    oldUnbilledLabels(state, nowMs).forEach(function (l) {
+      var d = l.dealId ? dealById[l.dealId] || null : null;
+      var cust = l.customerId ? (state.customers || []).find(function (c) { return c && c.id === l.customerId; }) : null;
+      add('shipping_unbilled_old', 'Shipping label unbilled', d, { keyPart: l.id },
+        'Shipping label $' + (Number(l.cost) || 0).toFixed(2) + ' for ' + (cust ? cust.name : l.recipientName || 'unknown') + ' (' + (l.shipDate || 'no date') + ') is not billed yet.');
+    });
+
+    // Gmail watches that run out within 48 hours (the Function renews them).
+    var watches = [];
+    (o.integrations || []).forEach(function (i) {
+      if (!i || !i.refreshToken || !i.mailbox) return;
+      var exp = Number(i.watchExpiration) || 0;
+      if (!exp || exp - nowMs < RECONCILE_WATCH_WARN_MS || i.watchError) watches.push({ mailbox: i.mailbox, expiresAt: exp ? new Date(exp).toISOString() : null });
+    });
+    return { checked: checked, findings: out, watches: watches };
+  }
+
+  // The ERP-3 event body for an auto finding: the same shape POST /events takes, tagged source reconcile.
+  function reconcileEventBody(finding, date) {
+    var ev = finding.fix && finding.fix.event ? finding.fix.event : null;
+    if (!ev) return null;
+    var body = { type: ev.type, dealId: finding.dealId, source: RECONCILE_ACTOR, payload: Object.assign({}, ev.payload) };
+    if (ev.at) body.at = ev.at;
+    body.evidence = ev.evidence || { url: RECONCILE_URL_BASE + date + '/' + encodeURIComponent(finding.dealId || finding.key) };
+    return body;
+  }
+
+  function reconcileDigestText(autoFixed, needsReview) {
+    return autoFixed + ' auto-fixed, ' + needsReview + ' need a look';
+  }
+
+  function reconcileDriftTask(f, at, date) {
+    return {
+      id: makeId('t'), title: 'Drift: ' + f.text, dueDate: null, done: false, dealId: f.dealId || null,
+      entityType: f.dealId ? 'lead' : null, entityId: f.dealId || null, bucket: 'tasks-crm-follow-ups', createdAt: at, completedAt: null,
+      quadrant: 'do', today: false, personal: false, urgent: false, delegatedTo: null, decideOption: null, suppressed: false, dismissedAt: null,
+      source: 'reconcile', driftKey: f.key, drift: { rule: f.rule, label: f.label, fix: f.fix, status: 'open', date: date }
+    };
+  }
+
+  // Applies one auto fix of the issue #173 rules. Every write sets updatedAt / updatedBy 'reconcile' and logs to changeLog
+  // (source reconcile). Idempotent. Returns true when something changed.
+  function reconcileApplyFix(state, f, c) {
+    var at = c.at, date = c.date, fix = f.fix || {};
+    var deal = f.dealId ? (state.deals || []).find(function (d) { return d && d.id === f.dealId; }) : null;
+    if (fix.kind === 'ensureOrder') {
+      var po = (state.customerPos || []).find(function (p) { return p && p.id === fix.poId; });
+      if (!po) throw new Error('The PO is gone');
+      var eo = ensureOrderForPo(state, po, { at: at, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, step: 'po_received' });
+      if (!eo.created) return false;
+      eo.order.updatedBy = RECONCILE_ACTOR;
+      orderLogCreate(state, eo.order, { at: at, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, evidence: 'po:' + po.id });
+      return true;
+    }
+    if (fix.kind === 'ensureOrderForInvoice') {
+      var e = (state.billingEntries || []).find(function (x) { return x && x.id === fix.billingEntryId && !x.voided; });
+      if (!e) throw new Error('The billing entry is gone');
+      var ei = ensureOrderForInvoice(state, e, { deal: deal, at: at, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR });
+      if (!ei.created) return false;
+      orderLogCreate(state, ei.order, { at: at, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, evidence: 'billing:' + e.id });
+      return true;
+    }
+    if (fix.kind === 'markWon') {
+      if (!deal) throw new Error('The deal is gone');
+      if (isClosedLead(deal)) return false;
+      var ref = String(fix.invoiceRef || '').trim();
+      var evidence = ref ? { bankInvoice: ref } : { url: RECONCILE_URL_BASE + date + '/' + encodeURIComponent(deal.id) + '/' + encodeURIComponent(fix.billingEntryId || 'paid') };
+      markLeadWon(state, deal, { by: RECONCILE_ACTOR, at: at });
+      var wl = state.changeLog[state.changeLog.length - 1];
+      if (wl && wl.entityId === deal.id) { wl.source = RECONCILE_ACTOR; wl.evidence = 'billingEntry:' + (fix.billingEntryId || ''); wl.detail += ' (paid invoice ' + (ref || fix.billingEntryId) + ', reconcile)'; }
+      // The note event moves a won deal onto a won stage, writes the timeline and the audit entry, and is idempotent on the evidence.
+      applyEvent(state, { type: 'note', dealId: deal.id, source: RECONCILE_ACTOR, evidence: evidence,
+        payload: { summary: 'Reconcile: paid invoice ' + (ref || fix.billingEntryId) + ', marked won', billingEntryId: fix.billingEntryId || null, invoiceRef: ref || null } },
+      { by: RECONCILE_ACTOR, botId: RECONCILE_ACTOR, actedFor: null, at: at, isAdmin: false });
+      deal.updatedBy = RECONCILE_ACTOR;
+      // Paid with no customer PO: the invoice is the order, in the same pass, so tomorrow's run has nothing left to do.
+      if (deal.customerId && !(state.customerPos || []).some(function (p) { return p && p.customerId === deal.customerId; })) {
+        (state.billingEntries || []).forEach(function (be) {
+          if (!be || be.voided || be.dealId !== deal.id || (be.status !== 'invoiced' && be.status !== 'paid')) return;
+          var mi = ensureOrderForInvoice(state, be, { deal: deal, at: at, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR });
+          if (mi.created) orderLogCreate(state, mi.order, { at: at, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, evidence: 'billing:' + be.id });
+        });
+      }
+      return true;
+    }
+    if (fix.kind === 'moveSku') {
+      var k = (state.skus || []).find(function (x) { return x && x.id === fix.skuId; });
+      if (!k) throw new Error('The SKU job is gone');
+      // Forward only: only a job still on Pre-Production moves, and only onto a Production stage.
+      if (!skuOnPreProduction(state, k) || stageKindOf(state, fix.stage) !== 'po-line') return false;
+      var from = moveSkuLogged(state, k, fix.stage, { at: at, by: RECONCILE_ACTOR }, 'Reconcile: PO line is ahead, moved to ' + (state.stageLabels && state.stageLabels[fix.stage] || fix.stage));
+      k.updatedBy = RECONCILE_ACTOR;
+      state.changeLog.push({ id: makeId('chg'), at: at, who: RECONCILE_ACTOR, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, action: 'stage', entityType: 'sku', entityId: k.id,
+        field: 'stage', oldValue: from, newValue: fix.stage, detail: 'Stage ' + from + ' to ' + fix.stage + ' (PO line is ahead of the job)' });
+      return true;
+    }
+    throw new Error('Unknown fix ' + fix.kind);
+  }
+
+  // Runs the whole pass on the state (mutates it; pass a copy for a dry run). o: { at, date, threads, integrations }.
+  // Returns { checked, autoFixed, needsReview, byRule, events, errors, digest, watches }. events lists the ERP-3 bodies used.
+  function runReconcile(state, o) {
+    o = o || {};
+    ensureArrays(state);
+    if (!Array.isArray(state.tasks)) state.tasks = [];
+    var at = o.at || nowIso();
+    var date = o.date || pacificDay(at);
+    var res = reconcileFindings(state, { nowMs: Date.parse(at), threads: o.threads, integrations: o.integrations });
+    var out = { checked: res.checked, autoFixed: 0, needsReview: 0, byRule: {}, events: [], errors: [], watches: res.watches, findings: res.findings.length };
+    function count(rule) { out.byRule[rule] = (out.byRule[rule] || 0) + 1; }
+    function ask(f) {
+      if (!f.task) { out.needsReview += 1; count(f.rule); return; }
+      var have = state.tasks.find(function (t) { return t && t.driftKey === f.key; });
+      if (have) {
+        if (!have.done) { out.needsReview += 1; count(f.rule); } // still waiting on a decision
+        return; // decided before (accepted or rejected): not raised again
+      }
+      var t = reconcileDriftTask(f, at, date);
+      state.tasks.push(t);
+      state.changeLog.push({ id: makeId('chg'), at: at, who: RECONCILE_ACTOR, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, action: 'create', entityType: 'task', entityId: t.id,
+        field: null, oldValue: null, newValue: t.title, detail: 'Drift task: ' + f.label });
+      out.needsReview += 1; count(f.rule);
+    }
+    var cap = o.autofixCap != null ? Number(o.autofixCap) : RECONCILE_AUTOFIX_CAP;
+    var capped = 0, closedTasks = 0;
+    out.autoFixKeys = [];
+    function rejectedBefore(f) {
+      return state.tasks.some(function (t) {
+        return t && t.driftKey && t.drift && t.drift.rule === f.rule && t.drift.status === 'rejected' && (t.driftKey === f.key || (f.rule === 'won_billed_no_po' && t.dealId && t.dealId === f.dealId));
+      });
+    }
+    // An open Drift task for something that now fixes itself is closed with a note, never deleted.
+    function closeDriftTasks(f) {
+      state.tasks.forEach(function (t) {
+        if (!t || t.done || !t.drift || t.source !== 'reconcile' || t.drift.rule !== f.rule) return;
+        if (t.driftKey !== f.key && !(f.rule === 'won_billed_no_po' && t.dealId && t.dealId === f.dealId)) return;
+        t.done = true; t.completedAt = at;
+        t.drift.status = 'auto-fixed'; t.drift.decidedBy = RECONCILE_ACTOR; t.drift.decidedAt = at; t.drift.note = 'auto-fixed by reconcile';
+        t.notes = (Array.isArray(t.notes) ? t.notes : []).concat([{ id: makeId('n'), at: at, by: RECONCILE_ACTOR, text: 'auto-fixed by reconcile' }]);
+        state.changeLog.push({ id: makeId('chg'), at: at, who: RECONCILE_ACTOR, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, action: 'drift-auto-fixed', entityType: t.dealId ? 'lead' : 'task',
+          entityId: t.dealId || t.id, field: null, oldValue: null, newValue: t.drift.rule, detail: 'Drift closed, auto-fixed by reconcile: ' + t.title });
+        closedTasks += 1;
+      });
+    }
+    res.findings.forEach(function (f) {
+      if (!f.auto) { ask(f); return; }
+      var isNew = RECONCILE_CAPPED_RULES.indexOf(f.rule) !== -1;
+      if (isNew && rejectedBefore(f)) return; // Owner rejected this drift before: respected, not fixed and not raised again
+      if (isNew && out.autoFixed - (out.eventFixed || 0) >= cap) { capped += 1; f.auto = false; ask(f); return; }
+      try {
+        var done;
+        if (isNew) done = reconcileApplyFix(state, f, { at: at, date: date });
+        else {
+          var body = reconcileEventBody(f, date);
+          var r = applyEvent(state, body, { by: RECONCILE_ACTOR, botId: RECONCILE_ACTOR, actedFor: null, at: at, isAdmin: false });
+          out.events.push(body);
+          done = r.status === 'applied';
+          if (done) out.eventFixed = (out.eventFixed || 0) + 1;
+        }
+        if (done) { out.autoFixed += 1; count(f.rule); out.autoFixKeys.push(f.key); closeDriftTasks(f); }
+      } catch (e) {
+        var msg = e && e.message ? e.message : 'error';
+        out.errors.push(f.key + ': ' + msg);
+        f.auto = false; f.text += ' (auto-fix refused: ' + msg + ')';
+        ask(f);
+      }
+    });
+    out.capped = capped; out.closedTasks = closedTasks;
+    if (res.findings.some(function (f) { return f.rule === 'order_stuck'; })) sweepOrderInvoiceTasks(state, { by: RECONCILE_ACTOR, nowMs: Date.parse(at) });
+    out.digest = reconcileDigestText(out.autoFixed, out.needsReview) + (capped ? ' (auto-fix cap of ' + cap + ' reached, ' + capped + ' left as flags)' : '');
+    if (!state.settings || typeof state.settings !== 'object') state.settings = {};
+    state.settings.reconcileDigest = { date: date, at: at, text: out.digest, autoFixed: out.autoFixed, needsReview: out.needsReview };
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return out;
+  }
+
+  // Open drift tasks for the Today list, oldest first.
+  function driftTasks(state) {
+    return (state.tasks || []).filter(function (t) { return t && t.source === 'reconcile' && t.drift && !t.done; })
+      .sort(function (a, b) { return String(a.createdAt || '').localeCompare(String(b.createdAt || '')); });
+  }
+
+  // Accept or reject one drift task. o: { by, at }. Accept runs the stored fix (an event goes through applyEvent with
+  // source reconcile); reject just closes it, and the same drift is not raised again. Returns { ok, error?, status }.
+  function resolveDriftTask(state, taskId, decision, o) {
+    o = o || {};
+    ensureArrays(state);
+    var t = (state.tasks || []).find(function (x) { return x && x.id === taskId && x.source === 'reconcile' && x.drift; });
+    if (!t) return { ok: false, error: 'Drift task not found' };
+    if (t.done) return { ok: false, error: 'Already decided' };
+    var at = o.at || nowIso(), by = o.by || 'user';
+    var fix = t.drift.fix;
+    var date = t.drift.date || pacificDay(at);
+    var deal = t.dealId ? (state.deals || []).find(function (d) { return d && d.id === t.dealId; }) : null;
+    if (decision === 'accept' && fix) {
+      var c = { by: by, botId: RECONCILE_ACTOR, actedFor: null, at: at, isAdmin: true };
+      try {
+        if (fix.kind === 'event') {
+          applyEvent(state, reconcileEventBody({ fix: fix, dealId: t.dealId, key: t.driftKey }, date), c);
+        } else if (fix.kind === 'markWon') {
+          if (!deal) return { ok: false, error: 'The deal is gone' };
+          if (!isClosedLead(deal)) markLeadWon(state, deal, { by: by, at: at });
+          applyEvent(state, { type: 'note', dealId: deal.id, source: RECONCILE_ACTOR, payload: { summary: 'Reconcile: accepted, marked won' },
+            evidence: { url: RECONCILE_URL_BASE + date + '/' + encodeURIComponent(deal.id) + '/accept' } }, c);
+        } else if (fix.kind === 'setStage') {
+          if (!deal) return { ok: false, error: 'The deal is gone' };
+          var from = deal.stage || null;
+          deal.stage = fix.stage; deal.stageEnteredAt = at; deal.updatedAt = at;
+          state.changeLog.push({ id: makeId('chg'), at: at, who: by, by: by, actedFor: null, source: RECONCILE_ACTOR, action: 'stage', entityType: 'lead', entityId: deal.id,
+            field: 'stage', oldValue: from, newValue: fix.stage, detail: 'Stage ' + (from || '(none)') + ' to ' + fix.stage + ' (reconcile accepted by ' + by + ')' });
+        } else if (fix.kind === 'poLineStatus') {
+          var po = (state.customerPos || []).find(function (p) { return p && p.id === fix.poId; });
+          var line = po && (po.lines || []).find(function (l) { return l && l.id === fix.lineId; });
+          if (!line) return { ok: false, error: 'The PO line is gone' };
+          var was = line.status || 'open';
+          line.status = fix.status; po.updatedAt = at;
+          state.changeLog.push({ id: makeId('chg'), at: at, who: by, by: by, actedFor: null, source: RECONCILE_ACTOR, action: 'update', entityType: 'po', entityId: po.id,
+            field: 'line.' + line.id + '.status', oldValue: was, newValue: fix.status, detail: 'PO line status ' + was + ' to ' + fix.status + ' (reconcile accepted by ' + by + ')' });
+        } else if (fix.kind === 'ensureOrder') {
+          var po2 = (state.customerPos || []).find(function (p) { return p && p.id === fix.poId; });
+          if (!po2) return { ok: false, error: 'The PO is gone' };
+          var eo = ensureOrderForPo(state, po2, { at: at, by: by, source: RECONCILE_ACTOR, step: 'po_received' });
+          if (eo.created) orderLogCreate(state, eo.order, { at: at, by: by, source: RECONCILE_ACTOR });
+        }
+      } catch (e) {
+        return { ok: false, error: e && e.message ? e.message : String(e) };
+      }
+    }
+    t.done = true; t.completedAt = at;
+    t.drift.status = decision === 'accept' ? 'accepted' : 'rejected';
+    t.drift.decidedBy = by; t.drift.decidedAt = at;
+    state.changeLog.push({ id: makeId('chg'), at: at, who: by, by: by, actedFor: null, source: RECONCILE_ACTOR, action: 'drift-' + (decision === 'accept' ? 'accept' : 'reject'),
+      entityType: t.dealId ? 'lead' : 'task', entityId: t.dealId || t.id, field: null, oldValue: null, newValue: t.drift.rule, detail: 'Drift ' + t.drift.status + ': ' + t.title });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return { ok: true, status: t.drift.status };
   }
 
   // ---------------------------------------------------------------------
@@ -7253,7 +8993,7 @@
   }
   function replyOwnerIsUs(owner) {
     var o = String(owner || '').trim().toLowerCase();
-    return o === 'us' || o.indexOf('Example Molding Co.') === 0;
+    return o === 'us' || o.indexOf('example co') === 0;
   }
   function replyOwnerIsCustomer(owner) { return String(owner || '').trim().toLowerCase() === 'customer'; }
   // Chip data for a card or row: null when unknown. kind: us / customer / other. red: ours and 3 days or older.
@@ -7263,7 +9003,7 @@
     var t = deal.waitingSince ? Date.parse(deal.waitingSince) : NaN;
     var days = isNaN(t) ? null : Math.max(0, Math.floor(((nowMs == null ? Date.now() : nowMs) - t) / 86400000));
     var kind = replyOwnerIsUs(owner) ? 'us' : replyOwnerIsCustomer(owner) ? 'customer' : 'other';
-    var name = kind === 'customer' ? 'Waiting on customer' : owner.toLowerCase() === 'us' ? 'Us' : owner.replace(/^Example Molding Co.\s*\/\s*/i, '');
+    var name = kind === 'customer' ? 'Waiting on customer' : owner.toLowerCase() === 'us' ? 'Us' : owner.replace(/^example co\s*\/\s*/i, '');
     return { owner: owner, kind: kind, days: days, red: kind === 'us' && days != null && days >= REPLY_SLA_DAYS,
       text: name + (days == null ? '' : ' · ' + days + 'd') };
   }
@@ -7324,7 +9064,1870 @@
     return { board: board, slippedToday: slipped, customerSilent5: silent, noUpdate7: noUpdate, missingOwnerDue: missing, paymentPending: pay, count: projects.length };
   }
 
+  // ---------------------------------------------------------------------
+  // SalesBot chat (issue #138). Pure helpers shared by the app, the Functions and the tests.
+  // Rooms: deal:{dealId} and sales-funnel. Messages live in chatRooms/{roomId}/messages (outside
+  // workspace/main). The context block is built server side in chatSend and sent with every outbound message.
+  // ---------------------------------------------------------------------
+  var CHAT_CONTEXT_MAX = 3072;
+  var CHAT_FUNNEL_ROOM = 'sales-funnel';
+  var CHAT_TEXT_MAX = 4000;
+  // Bots that can sit behind a chat room. The Grok Bot id is SalesBot's (sales). Rooms store botId only.
+  var CHAT_BOTS = {
+    salesbot: { id: 'salesbot', label: 'SalesBot', grokBotId: '392760dc-b89c-421d-8064-2fdf42013320' }
+  };
+  var CHAT_DEFAULT_BOT = 'salesbot';
+  var CHAT_APP_URL = 'https://YOUR-PROJECT-ID.web.app/';
+
+  // { kind: 'deal', dealId } | { kind: 'funnel' } | null. Anything else is not a room we serve.
+  function chatRoomInfo(roomId) {
+    var id = String(roomId == null ? '' : roomId);
+    if (id === CHAT_FUNNEL_ROOM) return { kind: 'funnel', roomId: id, botId: CHAT_DEFAULT_BOT };
+    var m = /^deal:([A-Za-z0-9_.-]{1,80})$/.exec(id);
+    return m ? { kind: 'deal', roomId: id, dealId: m[1], botId: CHAT_DEFAULT_BOT } : null;
+  }
+
+  // Bot posts (chatPost) are allowed only into a room of its own bot, and only deal:* and sales-funnel.
+  // room is the stored chatRooms/{id} document (or null for a room that does not exist yet).
+  function chatPostAllowed(auth, roomId, room) {
+    var info = chatRoomInfo(roomId);
+    if (!info) return { ok: false, status: 403, error: 'Bots can post only to deal:* and sales-funnel rooms' };
+    var sections = auth && auth.grant && auth.grant.sections;
+    if (!sections || sections.chat !== 'write') return { ok: false, status: 403, error: 'chatPost needs the chat: write permission on the bot grant' };
+    var bot = auth.sopBotId || (auth.grant && auth.grant.sopBotId) || null;
+    var roomBot = (room && room.botId) || info.botId;
+    if (!bot || bot !== roomBot) return { ok: false, status: 403, error: 'This room belongs to another bot' };
+    return { ok: true, info: info };
+  }
+
+  function chatClip(v, n) {
+    var t = String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+    return t.length <= n ? t : t.slice(0, Math.max(0, n - 1)).replace(/\s+$/, '') + '…';
+  }
+  function chatBytes(s) {
+    if (typeof Buffer !== 'undefined') return Buffer.byteLength(s, 'utf8');
+    return unescape(encodeURIComponent(s)).length;
+  }
+  function chatDays(from, now) {
+    var a = Date.parse(from || '');
+    var b = Date.parse(now || '');
+    if (!isFinite(a) || !isFinite(b) || b < a) return 0;
+    return Math.floor((b - a) / 86400000);
+  }
+
+  // Renders the context to compact text. Shrinks step by step until it fits the cap: fewer threads,
+  // fewer touches, shorter text. The header lines (deal, stage, contact, link) always stay.
+  function chatFit(build) {
+    var steps = [{ t: 5, h: 3, n: 5, c: 160 }, { t: 4, h: 3, n: 4, c: 110 }, { t: 3, h: 2, n: 3, c: 80 }, { t: 2, h: 1, n: 2, c: 50 }, { t: 1, h: 1, n: 1, c: 30 }, { t: 0, h: 0, n: 0, c: 20 }];
+    var text = '';
+    for (var i = 0; i < steps.length; i++) {
+      text = build(steps[i]);
+      if (chatBytes(text) <= CHAT_CONTEXT_MAX) return text;
+    }
+    while (chatBytes(text) > CHAT_CONTEXT_MAX && text.length > 10) text = text.slice(0, Math.floor(text.length * 0.9));
+    return text;
+  }
+
+  // Context for one deal room. opts: { now, threads (emailThreads docs for the deal), link }.
+  // Returns { text, bytes }.
+  function buildDealChatContext(state, deal, opts) {
+    var o = opts || {};
+    var now = o.now || new Date().toISOString();
+    var contact = leadPrimaryContact(state, deal);
+    var link = o.link || (CHAT_APP_URL + '#lead=' + encodeURIComponent(deal.id));
+    var text = chatFit(function (lim) {
+      var L = [];
+      L.push('[Matrix context: deal]');
+      L.push('Deal: ' + chatClip(deal.id, 60) + ' | ' + chatClip(deal.title || deal.company || '', lim.c));
+      L.push('Company: ' + chatClip(deal.company || '', lim.c));
+      L.push('Stage: ' + chatClip(deal.stage || '', 60) + ', ' + chatDays(deal.stageEnteredAt || deal.createdAt, now) + ' days in stage');
+      L.push('Contact: ' + (contact ? chatClip(contact.name || '', 60) + ' <' + chatClip(contact.email || 'no email', 80) + '>' : 'none'));
+      var vals = deal.values && typeof deal.values === 'object' ? deal.values : null;
+      var parts = vals ? Object.keys(vals).filter(function (k) { return Number(vals[k]); }).map(function (k) { return k + ' ' + Number(vals[k]); }) : [];
+      L.push('Values: ' + (parts.length ? parts.join(', ') + ' (total ' + leadValueTotal(deal) + ')' : 'none'));
+      L.push('Next follow-up: ' + (deal.nextFollowUp ? String(deal.nextFollowUp).slice(0, 10) : 'none'));
+      var tl = (deal.timeline || []).filter(function (e) { return e && e.type !== 'chat' && (e.text || e.at); })
+        .sort(function (a, b) { return String(b.at || '').localeCompare(String(a.at || '')); }).slice(0, lim.t);
+      if (tl.length) L.push('Recent touches:');
+      tl.forEach(function (e) { L.push('- ' + dayOf(e.at) + ' ' + (e.type || 'note') + ': ' + chatClip(e.text, lim.c)); });
+      var th = (o.threads || []).filter(Boolean).slice().sort(function (a, b) { return String(b.lastMessageAt || '').localeCompare(String(a.lastMessageAt || '')); }).slice(0, lim.h);
+      if (th.length) L.push('Email threads:');
+      th.forEach(function (t) { L.push('- ' + dayOf(t.lastMessageAt) + ' ' + (t.lastDirection || '') + ': ' + chatClip(t.subject || '(no subject)', lim.c)); });
+      var open = (state.tasks || []).filter(function (t) { return t && !t.done && t.dealId === deal.id; }).slice(0, lim.n);
+      if (open.length) L.push('Open items:');
+      open.forEach(function (t) { L.push('- ' + chatClip(t.title || '', lim.c) + (t.dueDate ? ' (due ' + dayOf(t.dueDate) + ')' : '')); });
+      L.push('Card: ' + link);
+      return L.join('\n');
+    });
+    return { text: text, bytes: chatBytes(text) };
+  }
+
+  // Pipeline summary for the sales-funnel room: counts and value per stage on CRM boards, the stale
+  // list and the reply-waiting list. opts: { link }.
+  function buildFunnelChatContext(state, opts) {
+    var o = opts || {};
+    var areas = {};
+    (state.areas || []).forEach(function (a) { if (a) areas[a.id] = a.role; });
+    var stages = [];
+    (state.sections || []).forEach(function (s) {
+      if (s && areas[s.area] === 'crm') (s.stages || []).forEach(function (st) { if (stages.indexOf(st) === -1) stages.push(st); });
+    });
+    var deals = (state.deals || []).filter(function (d) { return d && stages.indexOf(d.stage) !== -1; });
+    var rows = stages.map(function (st) {
+      var ds = deals.filter(function (d) { return d.stage === st; });
+      return { stage: st, n: ds.length, value: ds.reduce(function (t, d) { return t + leadValueTotal(d); }, 0) };
+    }).filter(function (r) { return r.n; });
+    var stale = deals.filter(function (d) { return d.stale === true; });
+    var waiting = deals.filter(function (d) { return d.email && d.email.replyWaiting === true; });
+    var name = function (d, n) { return chatClip(d.title || d.company || d.id, n) + ' [' + chatClip(d.id, 40) + ']'; };
+    var text = chatFit(function (lim) {
+      var keep = Math.max(lim.t * 4, 3);
+      var L = ['[Matrix context: sales funnel]', 'Open leads: ' + deals.length + ', value ' + deals.reduce(function (t, d) { return t + leadValueTotal(d); }, 0), 'By stage:'];
+      rows.slice(0, keep).forEach(function (r) { L.push('- ' + chatClip(r.stage, 40) + ': ' + r.n + ', ' + r.value); });
+      if (rows.length > keep) L.push('- ... ' + (rows.length - keep) + ' more stages');
+      L.push('Stale (' + stale.length + '):');
+      stale.slice(0, lim.t * 2).forEach(function (d) { L.push('- ' + name(d, lim.c)); });
+      L.push('Reply waiting (' + waiting.length + '):');
+      waiting.slice(0, lim.t * 2).forEach(function (d) { L.push('- ' + name(d, lim.c)); });
+      L.push('Matrix: ' + (o.link || CHAT_APP_URL));
+      return L.join('\n');
+    });
+    return { text: text, bytes: chatBytes(text) };
+  }
+
+  // Oldest first; ties broken by id so the order never flips between snapshots.
+  function chatSortMessages(rows) {
+    return (rows || []).filter(Boolean).slice().sort(function (a, b) {
+      var c = String(a.at || '').localeCompare(String(b.at || ''));
+      return c || String(a.id || '').localeCompare(String(b.id || ''));
+    });
+  }
+
+  // Server rows plus optimistic local rows (pending, with a clientId). A pending row goes away once the
+  // server row with the same clientId arrives.
+  function chatMergeMessages(serverRows, pendingRows) {
+    var seen = {};
+    (serverRows || []).forEach(function (m) { if (m && m.clientId) seen[m.clientId] = true; });
+    var rest = (pendingRows || []).filter(function (p) { return p && !seen[p.clientId]; });
+    return chatSortMessages((serverRows || []).concat(rest));
+  }
+
+  // Typing state: the last message is ours and no reply came yet (give up after the window).
+  function chatIsWaiting(rows, now, windowMs) {
+    var list = chatSortMessages(rows);
+    var last = list[list.length - 1];
+    if (!last || last.role !== 'user') return false;
+    var t = Date.parse(last.at || '');
+    return !isFinite(t) || (Date.parse(now) - t) < (windowMs || 120000);
+  }
+
+  // Unread: the room's last bot message is newer than the time this person last opened it.
+  function chatUnread(room, seenAt) {
+    return !!(room && room.lastBotMessageAt && String(room.lastBotMessageAt) > String(seenAt || ''));
+  }
+
+  // One line per conversation day on the deal timeline (type 'chat'). Returns the entry added, or null
+  // when that day already has one. Sets deal.updatedAt; the caller saves.
+  function addChatTimelinePointer(deal, at, by) {
+    if (!deal) return null;
+    var day = dayOf(at);
+    if (!Array.isArray(deal.timeline)) deal.timeline = [];
+    if (deal.timeline.some(function (e) { return e && e.type === 'chat' && dayOf(e.at) === day; })) return null;
+    var e = { id: makeId('tl'), type: 'chat', text: 'Chatted with SalesBot (see the SalesBot tab)', at: at, source: by || 'chat' };
+    deal.timeline.push(e);
+    deal.updatedAt = at;
+    return e;
+  }
+
+  // ---------------------------------------------------------------------
+  // Production tasks (issue #139). Ordinary records in state.tasks with kind 'production' and no bucket, so
+  // the normal Tasks lists never show them. Dates are America/Los_Angeles days (YYYY-MM-DD). Nothing is deleted.
+  // ---------------------------------------------------------------------
+  var PRODUCTION_TYPES = ['3d_print', 'production_run', 'mold_prep', 'qc', 'shipping_prep', 'other'];
+  var PRODUCTION_TYPE_LABEL = { '3d_print': '3D print', production_run: 'Production run', mold_prep: 'Mold prep', qc: 'QC', shipping_prep: 'Shipping prep', other: 'Other' };
+  var PRODUCTION_STATUSES = ['todo', 'doing', 'done', 'blocked'];
+  var PRODUCTION_STATUS_LABEL = { todo: 'To do', doing: 'Doing', done: 'Done', blocked: 'Blocked' };
+  var PRODUCTION_DEFAULT_ASSIGNEE = 'Production team';
+  var PRODUCTION_DONE_HIDE_DAYS = 30;
+
+  function isProductionTask(t) { return !!t && t.kind === 'production'; }
+
+  // now: a YYYY-MM-DD string, or a Date, ms or ISO timestamp (read as a Pacific day).
+  function productionToday(now) {
+    if (typeof now === 'string' && isIsoDay(now)) return now;
+    if (now instanceof Date) return pacificDay(now.toISOString());
+    if (typeof now === 'number') return pacificDay(new Date(now).toISOString());
+    return pacificDay(now || undefined);
+  }
+
+  function productionLog(state, o, t, action, field, oldV, newV, detail) {
+    ensureArrays(state);
+    state.changeLog.push({
+      id: makeId('chg'), at: o.at, who: o.by || 'production', by: o.by || 'production', source: o.source || 'production',
+      action: action, entityType: 'task', entityId: t.id, field: field || null,
+      oldValue: oldV == null ? null : oldV, newValue: newV == null ? null : newV, detail: detail
+    });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+  }
+
+  // f: { title, jobRef, type, assignee, dueDate, scheduledDate, priority, qty, part, notes, customer, dealId }
+  // Defaults: type other, Production team, normal priority, status todo, due and scheduled today (Pacific).
+  function newProductionTask(state, f, o) {
+    f = f || {}; o = o || {};
+    ensureArrays(state);
+    if (!Array.isArray(state.tasks)) state.tasks = [];
+    var title = String(f.title || '').trim();
+    if (!title) throw new Error('A title is needed.');
+    var at = o.at || new Date().toISOString();
+    var today = pacificDay(at);
+    var type = PRODUCTION_TYPES.indexOf(f.type) !== -1 ? f.type : 'other';
+    var due = isoDayOf(f.dueDate) || isoDayOf(f.scheduledDate) || today;
+    var sched = isoDayOf(f.scheduledDate) || (due < today ? today : due);
+    var qty = f.qty === '' || f.qty == null ? null : Number(f.qty);
+    var dealId = f.dealId || null;
+    var t = {
+      id: makeId('t'), kind: 'production', title: title, jobRef: String(f.jobRef || '').trim() || null, type: type,
+      assignee: String(f.assignee || '').trim() || PRODUCTION_DEFAULT_ASSIGNEE, dueDate: due, scheduledDate: sched,
+      priority: f.priority === 'high' ? 'high' : 'normal', qty: qty != null && isFinite(qty) ? qty : null,
+      part: String(f.part || '').trim() || null, customer: String(f.customer || '').trim() || null,
+      status: 'todo', blockedReason: null, notes: String(f.notes || '').trim() || null,
+      done: false, completedAt: null, bucket: null, dealId: dealId, entityType: dealId ? (f.entityType || 'lead') : null, entityId: dealId,
+      createdAt: at, updatedAt: at, updatedBy: o.by || null, source: o.source || 'production'
+    };
+    state.tasks.push(t);
+    productionLog(state, { at: at, by: o.by, source: o.source }, t, 'create', null, null, t.title,
+      'Pushed to Production: ' + t.title + ' (' + PRODUCTION_TYPE_LABEL[t.type] + ', ' + t.assignee + ', scheduled ' + t.scheduledDate + ')');
+    return t;
+  }
+
+  // Allowed moves. Anything can be blocked or done; done only reopens to todo.
+  var PRODUCTION_NEXT = { todo: ['doing', 'done', 'blocked'], doing: ['todo', 'done', 'blocked'], blocked: ['todo', 'doing', 'done'], done: ['todo'] };
+
+  // Throws when the move is not allowed. Blocked needs a reason. Returns the task.
+  function setProductionStatus(state, t, status, o) {
+    o = o || {};
+    if (!isProductionTask(t)) throw new Error('Not a production task.');
+    if (PRODUCTION_STATUSES.indexOf(status) === -1) throw new Error('Unknown status.');
+    var from = t.status || 'todo';
+    if (from === status) return t;
+    if ((PRODUCTION_NEXT[from] || []).indexOf(status) === -1) throw new Error('Cannot go from ' + from + ' to ' + status + '.');
+    var reason = String(o.reason || '').trim();
+    if (status === 'blocked' && !reason) throw new Error('Say why it is blocked.');
+    var at = o.at || new Date().toISOString();
+    t.status = status;
+    t.blockedReason = status === 'blocked' ? reason : null;
+    t.done = status === 'done';
+    t.completedAt = status === 'done' ? at : null;
+    t.updatedAt = at; t.updatedBy = o.by || null;
+    productionLog(state, { at: at, by: o.by, source: o.source }, t, 'update', 'status', from, status,
+      t.title + ': ' + PRODUCTION_STATUS_LABEL[from] + ' to ' + PRODUCTION_STATUS_LABEL[status] + (reason && status === 'blocked' ? ' (' + reason + ')' : ''));
+    return t;
+  }
+
+  // Schedules the task on another day. A due date earlier than the new day moves with it.
+  function moveProductionTask(state, t, ymd, o) {
+    o = o || {};
+    if (!isProductionTask(t)) throw new Error('Not a production task.');
+    var day = isoDayOf(ymd);
+    if (!day) throw new Error('Pick a day.');
+    var at = o.at || new Date().toISOString();
+    var from = t.scheduledDate || null;
+    if (from === day) return t;
+    t.scheduledDate = day;
+    if (!t.dueDate || t.dueDate < day) t.dueDate = day;
+    t.updatedAt = at; t.updatedBy = o.by || null;
+    productionLog(state, { at: at, by: o.by, source: o.source }, t, 'update', 'scheduledDate', from, day, t.title + ': moved to ' + day);
+    return t;
+  }
+
+  function productionIsDone(t) { return t.status === 'done' || (!t.status && t.done); }
+  function productionDoneHidden(t, today) {
+    if (!productionIsDone(t)) return false;
+    var c = t.completedAt ? pacificDay(t.completedAt) : '';
+    return !!c && daysBetween(c, today) > PRODUCTION_DONE_HIDE_DAYS;
+  }
+
+  // Missed tasks. overdue: not done and due before today (Pacific). notStarted: still todo and its scheduled day has passed.
+  // count: distinct tasks in either list. nowPT: a Pacific day string, or a Date, ms or ISO timestamp.
+  function productionTaskFlags(tasks, nowPT) {
+    var today = productionToday(nowPT);
+    var overdue = [], notStarted = [], ids = {};
+    (tasks || []).forEach(function (t) {
+      if (!isProductionTask(t) || t.archived || productionIsDone(t)) return;
+      var due = isoDayOf(t.dueDate), sched = isoDayOf(t.scheduledDate);
+      var isOver = !!due && due < today;
+      var isLate = (t.status || 'todo') === 'todo' && !!sched && sched < today;
+      if (isOver) overdue.push(t);
+      if (isLate) notStarted.push(t);
+      if (isOver || isLate) ids[t.id] = true;
+    });
+    overdue.sort(function (a, b) { return String(a.dueDate || '').localeCompare(String(b.dueDate || '')); });
+    notStarted.sort(function (a, b) { return String(a.scheduledDate || '').localeCompare(String(b.scheduledDate || '')); });
+    return { overdue: overdue, notStarted: notStarted, count: Object.keys(ids).length };
+  }
+
+  // Production Today: overdue pinned on top, then today's work grouped by assignee (Production team first).
+  // Today's list: not done and due or scheduled today or earlier, or in progress or blocked; plus tasks done today.
+  // Done tasks older than 30 days are hidden (filter only).
+  function productionTodayView(tasks, nowPT) {
+    var today = productionToday(nowPT);
+    var overdue = [], rest = [];
+    (tasks || []).forEach(function (t) {
+      if (!isProductionTask(t) || t.archived || productionDoneHidden(t, today)) return;
+      var due = isoDayOf(t.dueDate), sched = isoDayOf(t.scheduledDate);
+      if (productionIsDone(t)) {
+        var c = t.completedAt ? pacificDay(t.completedAt) : '';
+        if (c === today || (!c && (due === today || sched === today))) rest.push(t);
+        return;
+      }
+      if (due && due < today) { overdue.push(t); return; }
+      if ((due && due <= today) || (sched && sched <= today) || t.status === 'doing' || t.status === 'blocked') rest.push(t);
+    });
+    var rank = { blocked: 0, doing: 1, todo: 2, done: 3 };
+    function cmp(a, b) {
+      return (a.priority === 'high' ? 0 : 1) - (b.priority === 'high' ? 0 : 1) || (rank[a.status || 'todo'] - rank[b.status || 'todo']) || String(a.title).localeCompare(String(b.title));
+    }
+    overdue.sort(function (a, b) { return String(a.dueDate).localeCompare(String(b.dueDate)) || cmp(a, b); });
+    var map = {}, names = [];
+    rest.forEach(function (t) {
+      var n = t.assignee || PRODUCTION_DEFAULT_ASSIGNEE;
+      if (!map[n]) { map[n] = []; names.push(n); }
+      map[n].push(t);
+    });
+    names.sort(function (a, b) { return (a === PRODUCTION_DEFAULT_ASSIGNEE ? 0 : 1) - (b === PRODUCTION_DEFAULT_ASSIGNEE ? 0 : 1) || a.localeCompare(b); });
+    return { today: today, overdue: overdue, groups: names.map(function (n) { return { assignee: n, tasks: map[n].sort(cmp) }; }) };
+  }
+
+  // Monday of the week holding ymd.
+  function productionWeekStart(ymd) {
+    var d = isoDayOf(ymd);
+    if (!d) return '';
+    var dow = new Date(dayNum(d) * 86400000).getUTCDay();
+    return todayAddDays(d, -((dow + 6) % 7));
+  }
+
+  // Seven days from startYmd, each with the tasks scheduled that day (due date when never scheduled).
+  function productionWeek(tasks, startYmd) {
+    var start = isoDayOf(startYmd);
+    var days = [];
+    for (var i = 0; i < 7; i++) days.push({ date: todayAddDays(start, i), tasks: [] });
+    (tasks || []).forEach(function (t) {
+      if (!isProductionTask(t) || t.archived) return;
+      var day = isoDayOf(t.scheduledDate) || isoDayOf(t.dueDate);
+      var idx = day ? daysBetween(start, day) : -1;
+      if (idx >= 0 && idx < 7) days[idx].tasks.push(t);
+    });
+    days.forEach(function (d) { d.tasks.sort(function (a, b) { return (a.priority === 'high' ? 0 : 1) - (b.priority === 'high' ? 0 : 1) || String(a.title).localeCompare(String(b.title)); }); });
+    return days;
+  }
+
+  // ---------------------------------------------------------------------
+  // Team roles (issue #156, ERP-11). users/{email}.role is admin | staff | production | viewer; active:false
+  // means deactivated (never deleted). A missing or unknown role keeps today's behavior, so nothing breaks
+  // on deploy: an admin in roles[] is an admin, anyone else keeps full CRM access ('legacy'). The Firestore
+  // rules (firestore.rules.phase2.proposed) make the same decision; this is the UI side.
+  // Production and viewer never read workspace/main. They read a derived copy with no money:
+  // productionTasks/{id} and productionJobs/{id}, mirrored by admin and staff sessions (copy, never move).
+  // ---------------------------------------------------------------------
+  var TEAM_ROLES = ['admin', 'staff', 'production', 'viewer'];
+  var TEAM_ROLE_LABEL = { admin: 'Admin', staff: 'Staff', production: 'Production', viewer: 'Viewer' };
+  var TEAM_ROLE_NOTE = {
+    admin: 'Everything, including Team and Admin tools.',
+    staff: 'CRM and jobs. No Team page or Admin tools.',
+    production: 'Production Today, Week and Jobs (ship-to only). Can update tasks. No money, quotes, billing or contacts.',
+    viewer: 'Read-only Production Today, Week and Jobs. Cannot change anything.'
+  };
+  var DEFAULT_NEW_TEAM_ROLE = 'viewer';
+  var PRODUCTION_ENTRY_KINDS = ['inventory_move', 'inspection', 'shipment', 'labor'];
+
+  // doc: users/{email} data or null. Returns { role, legacy, active }. role is one of TEAM_ROLES,
+  // or 'none' when deactivated. legacy = no valid role was set (full CRM access, as before).
+  function teamRoleOf(doc) {
+    var d = doc || {};
+    if (d.active === false || d.status === 'inactive') return { role: 'none', legacy: false, active: false };
+    var r = String(d.role || '').toLowerCase();
+    if (TEAM_ROLES.indexOf(r) !== -1) return { role: r, legacy: false, active: true };
+    if (Array.isArray(d.roles) && d.roles.indexOf('admin') !== -1) return { role: 'admin', legacy: true, active: true };
+    return { role: 'staff', legacy: true, active: true };
+  }
+
+  // The floor roles read only the derived production copy.
+  function isFloorRole(role) { return role === 'production' || role === 'viewer'; }
+  function roleCan(role, cap) {
+    if (role === 'admin') return true;
+    if (cap === 'team' || cap === 'admin-tools') return false;
+    if (cap === 'crm' || cap === 'crm-write') return role === 'staff';
+    if (cap === 'production-read') return role === 'staff' || role === 'production' || role === 'viewer';
+    if (cap === 'production-write') return role === 'staff' || role === 'production';
+    if (cap === 'schedule-run') return role === 'staff' || role === 'production';
+    return false;
+  }
+
+  // Fields for a user added or changed on the Team page. Admin gets roles ['admin'], everyone else ['member'].
+  function teamUserFields(role) {
+    var r = TEAM_ROLES.indexOf(role) !== -1 ? role : DEFAULT_NEW_TEAM_ROLE;
+    return { role: r, roles: r === 'admin' ? ['admin'] : ['member'], active: true };
+  }
+
+  // Production task fields a floor session may write, and the whole set copied to the floor copy.
+  // No dealId, no entity links, no money.
+  var PRODUCTION_COPY_FIELDS = ['id', 'kind', 'title', 'jobRef', 'type', 'assignee', 'dueDate', 'scheduledDate', 'priority', 'qty',
+    'part', 'customer', 'status', 'blockedReason', 'notes', 'done', 'completedAt', 'createdAt', 'updatedAt', 'updatedBy', 'source',
+    'machineSlotId', 'slotStep', 'archived', 'archivedAt', 'archivedBy', 'archiveReason'];
+  var PRODUCTION_FLOOR_EDIT_FIELDS = ['status', 'blockedReason', 'notes', 'done', 'completedAt', 'scheduledDate', 'dueDate', 'updatedAt', 'updatedBy'];
+
+  function productionCopyOf(t) {
+    var o = {};
+    PRODUCTION_COPY_FIELDS.forEach(function (k) { o[k] = t[k] === undefined ? null : t[k]; });
+    return o;
+  }
+
+  // Ship-to only job summary from customer PO lines: PO number, customer name, SKU, qty, dates, ship-to.
+  // Never prices, amounts, terms, buyer, contacts or notes.
+  function productionJobsOf(state) {
+    var out = [];
+    var custName = {};
+    (state.customers || []).forEach(function (c) { if (c && c.id) custName[c.id] = c.name || ''; });
+    var skuLabel = {};
+    (state.skus || []).forEach(function (s) { if (s && s.id) skuLabel[s.id] = [s.code, s.name || s.title].filter(Boolean).join(' '); });
+    (state.customerPos || []).forEach(function (po) {
+      if (!po || !po.id || po.status === 'closed') return;
+      (po.lines || []).forEach(function (l, i) {
+        if (!l || l.status === 'closed') return;
+        var lid = String(l.id || (i + 1));
+        out.push({
+          id: String(po.id) + '_' + lid.replace(/[^A-Za-z0-9_-]/g, '_'),
+          poNumber: po.poNumber || '', customer: custName[po.customerId] || '',
+          sku: skuLabel[l.skuId] || l.description || '', qty: l.qty == null || l.qty === '' ? null : Number(l.qty),
+          dueDate: isoDayOf(l.shipDate) || isoDayOf(l.requiredDate) || isoDayOf(po.requiredDate) || '',
+          status: l.status || 'open', shipTo: po.shipTo || '', shipVia: po.shipVia || '',
+          updatedAt: po.updatedAt || ''
+        });
+      });
+    });
+    return out;
+  }
+
+  // What the floor roles may read: { tasks, jobs }. Pure; the caller mirrors changed docs.
+  function deriveProductionView(state) {
+    var tasks = (state.tasks || []).filter(isProductionTask).map(productionCopyOf);
+    return { tasks: tasks, jobs: productionJobsOf(state) };
+  }
+
+  // Docs in `derived` that differ from `existing` ({ id: doc }). Compares every field.
+  function productionMirrorDiff(derived, existing) {
+    existing = existing || {};
+    var writes = [];
+    derived.forEach(function (d) {
+      var cur = existing[d.id];
+      if (cur && String(cur.updatedAt || '') > String(d.updatedAt || '')) return; // a floor edit not merged yet: never overwrite it
+      if (!cur || Object.keys(d).some(function (k) {
+        return JSON.stringify(cur[k] === undefined ? null : cur[k]) !== JSON.stringify(d[k] === undefined ? null : d[k]);
+      })) writes.push(d);
+    });
+    return writes;
+  }
+
+  // Floor edits (productionTasks docs newer than the CRM copy) come back into state.tasks, field by field,
+  // only the floor-editable fields, with a change log entry. Returns the number of tasks changed.
+  function mergeProductionEdits(state, floorTasks, o) {
+    o = o || {};
+    var n = 0;
+    (floorTasks || []).forEach(function (f) {
+      if (!f || !f.id) return;
+      var t = (state.tasks || []).find(function (x) { return x && x.id === f.id && isProductionTask(x); });
+      if (!t || !f.updatedAt || String(f.updatedAt) <= String(t.updatedAt || '')) return;
+      if (PRODUCTION_STATUSES.indexOf(f.status) === -1) return;
+      var from = t.status || 'todo';
+      PRODUCTION_FLOOR_EDIT_FIELDS.forEach(function (k) { if (f[k] !== undefined) t[k] = f[k]; });
+      productionLog(state, { at: f.updatedAt, by: f.updatedBy, source: o.source || 'production-role' }, t, 'update', 'status', from, t.status,
+        t.title + ' (floor): ' + PRODUCTION_STATUS_LABEL[from] + ' to ' + PRODUCTION_STATUS_LABEL[t.status]);
+      n += 1;
+    });
+    return n;
+  }
+
+  // ---------------------------------------------------------------------
+  // Job costing (issue #153, ERP-8), V1: manual cost lines only. state.costEntries lives in the workspace state
+  // beside state.orders. A cost line belongs to an order (orderId) or, with no order yet, a deal (dealId).
+  // Money is added in cents so the numbers are exact. Missing is never treated as 0: computeJobMargin lists
+  // what is missing and leaves the number null. Rates are business facts: settings.costing starts null and
+  // nothing here invents one. ERP-6 (machine slots), ERP-7 (lots) and ERP-10 (freight) can add entries with
+  // their own source later; nothing here depends on them.
+  // ---------------------------------------------------------------------
+  var COST_CATEGORIES = ['material', 'labor', 'machine', 'outside', 'freight'];
+  var COST_UNITS = ['hr', 'lb', 'ea', '$'];
+  var COST_NET_TARGET = 0.07;
+  var COST_SOURCE_DEFAULT = 'manual';
+
+  function costSettings(state) {
+    var c = (state && state.settings && state.settings.costing && typeof state.settings.costing === 'object') ? state.settings.costing : {};
+    function rate(v) { var n = num(v); return n == null || n < 0 ? null : n; }
+    var target = num(c.netTarget);
+    return { laborRateDefault: rate(c.laborRateDefault), machineRateDefault: rate(c.machineRateDefault), overheadPct: rate(c.overheadPct), netTarget: target == null || target < 0 ? COST_NET_TARGET : target };
+  }
+
+  // Adds the costing settings with null rates if they are not there. Never changes a value already set.
+  function ensureCostSettings(state) {
+    if (!state.settings || typeof state.settings !== 'object') state.settings = {};
+    var c = state.settings.costing;
+    if (!c || typeof c !== 'object') c = state.settings.costing = {};
+    ['laborRateDefault', 'machineRateDefault', 'overheadPct'].forEach(function (k) { if (c[k] === undefined) c[k] = null; });
+    if (c.netTarget === undefined || c.netTarget === null) c.netTarget = COST_NET_TARGET;
+    if (!Array.isArray(state.costEntries)) state.costEntries = [];
+    return c;
+  }
+
+  function costCents(v) { var n = num(v); return n == null ? null : Math.round(n * 100); }
+  function costFrac(x) { return Math.round(x * 1e6) / 1e6; }
+
+  // YYYY-MM-DD in America/Los_Angeles for an ISO time.
+  function ptDay(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    var parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(d);
+    var o = {};
+    parts.forEach(function (p) { o[p.type] = p.value; });
+    return o.year + '-' + o.month + '-' + o.day;
+  }
+
+  // Clean one cost line. Returns { entry } or { error }. input: { orderId | dealId, category, description, qty, unit, unitCost, amount, date }.
+  function cleanCostEntry(state, input, ctx) {
+    input = input && typeof input === 'object' ? input : {};
+    ctx = ctx || {};
+    var orderId = String(input.orderId || '').trim(), dealId = String(input.dealId || '').trim();
+    if (!orderId && !dealId) return { error: 'Send orderId or dealId' };
+    var order = orderId ? (state.orders || []).find(function (o) { return o && o.id === orderId; }) : null;
+    if (orderId && !order) return { error: 'Order not found: ' + orderId };
+    if (order && !dealId && order.dealId) dealId = order.dealId;
+    if (dealId && !(state.deals || []).some(function (d) { return d && d.id === dealId; })) {
+      if (!order) return { error: 'Deal not found: ' + dealId };
+      dealId = '';
+    }
+    var category = String(input.category || '').trim().toLowerCase();
+    if (COST_CATEGORIES.indexOf(category) === -1) return { error: 'category must be one of: ' + COST_CATEGORIES.join(', ') };
+    var description = String(input.description || '').trim().replace(/\s+/g, ' ');
+    if (!description) return { error: 'Add a description' };
+    if (description.length > 200) description = description.slice(0, 200);
+    var unit = String(input.unit || '').trim().toLowerCase();
+    if (!unit) unit = category === 'labor' || category === 'machine' ? 'hr' : '$';
+    if (COST_UNITS.indexOf(unit) === -1) return { error: 'unit must be one of: ' + COST_UNITS.join(', ') };
+    var qty = num(input.qty), unitCost = num(input.unitCost), amount = num(input.amount);
+    if (qty != null && (qty < 0 || qty > 1e9)) return { error: 'qty must be 0 or more' };
+    if (unitCost != null && (unitCost < 0 || unitCost > 1e9)) return { error: 'unitCost must be 0 or more' };
+    var cs = costSettings(state);
+    if (unitCost == null && unit === 'hr' && qty != null && amount == null) {
+      var dr = category === 'labor' ? cs.laborRateDefault : category === 'machine' ? cs.machineRateDefault : null;
+      if (dr != null) unitCost = dr;
+    }
+    if (amount == null) {
+      if (unit === '$' && qty != null && unitCost == null) amount = qty;
+      else if (qty != null && unitCost != null) amount = Math.round(qty * unitCost * 100) / 100;
+      else return { error: category === 'labor' || category === 'machine' ? 'Rate not set: enter a unit cost or an amount' : 'Add an amount, or qty and unit cost' };
+    }
+    amount = Math.round(amount * 100) / 100;
+    if (!isFinite(amount) || amount === 0 || Math.abs(amount) > 1e8) return { error: 'amount must be a number other than 0' };
+    var at = ctx.at || nowIso();
+    var date = String(input.date || '').trim() || ptDay(at);
+    if (!isIsoDay(date)) return { error: 'Date must be YYYY-MM-DD' };
+    return { entry: {
+      id: makeId('cost'), orderId: orderId || null, dealId: dealId || null, category: category, description: description,
+      qty: qty, unit: unit, unitCost: unitCost, amount: amount, date: date,
+      enteredBy: ctx.by || 'user', source: ctx.source || COST_SOURCE_DEFAULT, createdAt: at, updatedAt: at, archived: false
+    } };
+  }
+
+  // Add a cost line with a change log entry. Returns { entry } or { error }; changes nothing on error.
+  function addCostEntry(state, input, ctx) {
+    ctx = ctx || {};
+    ensureArrays(state);
+    if (!Array.isArray(state.costEntries)) state.costEntries = [];
+    var res = cleanCostEntry(state, input, ctx);
+    if (res.error) return res;
+    var e = res.entry;
+    state.costEntries.push(e);
+    state.changeLog.push({
+      id: makeId('chg'), at: e.createdAt, who: e.enteredBy, by: e.enteredBy, actedFor: ctx.actedFor || null, source: e.source, action: 'create', entityType: 'cost', entityId: e.id,
+      field: null, oldValue: null, newValue: e.amount, evidence: ctx.evidence || null,
+      detail: 'Cost line ' + e.category + ': ' + e.description + ' ' + e.amount.toFixed(2) + ' on ' + (e.orderId ? 'order ' + e.orderId : 'deal ' + e.dealId)
+    });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return { entry: e };
+  }
+
+  // Archive a cost line (never deleted). Returns { entry } or { error }.
+  function archiveCostEntry(state, id, ctx) {
+    ctx = ctx || {};
+    ensureArrays(state);
+    var e = (state.costEntries || []).find(function (x) { return x && x.id === id; });
+    if (!e) return { error: 'Cost line not found' };
+    if (e.archived) return { entry: e, unchanged: true };
+    var at = ctx.at || nowIso(), by = ctx.by || 'user';
+    e.archived = true; e.archivedAt = at; e.archivedBy = by; e.archiveReason = String(ctx.reason || '').trim().slice(0, 200) || null; e.updatedAt = at;
+    state.changeLog.push({
+      id: makeId('chg'), at: at, who: by, by: by, actedFor: ctx.actedFor || null, source: ctx.source || COST_SOURCE_DEFAULT, action: 'archive', entityType: 'cost', entityId: e.id,
+      field: 'archived', oldValue: false, newValue: true, detail: 'Archived cost line ' + e.category + ': ' + e.description + ' ' + e.amount.toFixed(2) + (e.archiveReason ? ' (' + e.archiveReason + ')' : '')
+    });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return { entry: e };
+  }
+
+  // Bot event cost.add: payload { orderId?, category, description, qty, unit, unitCost, amount, date }. The lead comes from the event.
+  function applyCostEvent(state, ev, deal, c, evd, payload) {
+    var input = Object.assign({}, payload, { dealId: deal.id });
+    if (!input.orderId) {
+      var open = (state.orders || []).filter(function (o) { return o && o.dealId === deal.id && !o.archived && o.currentStep !== 'closed'; });
+      if (open.length === 1) input.orderId = open[0].id;
+    }
+    var res = addCostEntry(state, input, { by: c.by, actedFor: c.actedFor, source: c.botId, at: c.at, evidence: evd.key });
+    if (res.error) throw eventErr(400, 'cost.add: ' + res.error);
+    return res.entry;
+  }
+
+  function quoteRevenueCents(q) {
+    var t = costCents(q && q.total);
+    if (t != null) return t;
+    var sum = null;
+    ((q && q.lines) || []).forEach(function (l) {
+      ['tooling', 'designDfm', 'prototyping', 'partnerServices'].forEach(function (k) {
+        var v = costCents(l && l[k]);
+        if (v != null) sum = (sum || 0) + v;
+      });
+    });
+    return sum;
+  }
+
+  function costQuoteFor(state, dealId) {
+    if (!dealId) return null;
+    var list = (state.customerQuotes || []).filter(function (q) { return q && q.dealId === dealId && q.status !== 'superseded'; });
+    list.sort(function (a, b) {
+      var aa = a.status === 'accepted' ? 0 : 1, bb = b.status === 'accepted' ? 0 : 1;
+      return (aa - bb) || String(b.acceptedAt || b.sentAt || b.createdAt || '').localeCompare(String(a.acceptedAt || a.sentAt || a.createdAt || ''));
+    });
+    return list[0] || null;
+  }
+
+  // Margin for one job. id is an order id, or a deal id (all of that deal's orders and its cost lines).
+  // Money is in dollars; percentages are fractions (0.1 = 10%). Null means unknown, and `missing` says why.
+  // Revenue: the quote total (or its one-time fees), else the PO total. Margin uses billed revenue (invoiced or paid)
+  // when there is any, else the quoted revenue. Overhead is overheadPct of that revenue.
+  function computeJobMargin(state, id) {
+    state = state || {};
+    var cs = costSettings(state);
+    var order = (state.orders || []).find(function (o) { return o && o.id === id; }) || null;
+    var deal = order ? (state.deals || []).find(function (d) { return d && d.id === order.dealId; }) || null : (state.deals || []).find(function (d) { return d && d.id === id; }) || null;
+    var out = { id: id, kind: order ? 'order' : (deal ? 'deal' : null), label: '', dealId: null, orderIds: [], revenueQuoted: null, revenueBilled: null, revenuePaid: null, revenueBasis: null,
+      costQuoted: null, costActual: { material: null, labor: null, machine: null, outside: null, freight: null, total: null }, costVariance: null, overhead: null,
+      grossMargin: null, grossPct: null, netMargin: null, netPct: null, netTarget: cs.netTarget, belowTarget: false, entries: 0, missing: [] };
+    if (!order && !deal) { out.missing.push('job not found'); return out; }
+    var dealId = order ? order.dealId || null : deal.id;
+    out.dealId = dealId;
+    var orders = order ? [order] : (state.orders || []).filter(function (o) { return o && !o.archived && o.dealId === deal.id; });
+    out.orderIds = orders.map(function (o) { return o.id; });
+    out.label = order ? orderLabel(state, order) : (deal.company || deal.name || deal.id);
+
+    var quote = costQuoteFor(state, dealId);
+    var qCents = quote ? quoteRevenueCents(quote) : null;
+    var poCents = null;
+    orders.forEach(function (o) {
+      var po = orderPo(state, o);
+      if (!po) return;
+      var amt = orderTotals(o, po).amount;
+      if (amt > 0) poCents = (poCents || 0) + Math.round(amt * 100);
+    });
+    var rq = qCents != null && qCents > 0 ? qCents : poCents;
+    if (rq != null) out.revenueQuoted = rq / 100;
+
+    var billed = null, paid = null;
+    (dealId ? (state.billingEntries || []) : []).forEach(function (b) {
+      if (!b || b.voided || b.dealId !== dealId) return;
+      var cents = Math.round((Number(b.amount) || 0) * 100);
+      if (b.status === 'invoiced' || b.status === 'paid') billed = (billed || 0) + cents;
+      if (b.status === 'paid') paid = (paid || 0) + cents;
+    });
+    if (billed != null) out.revenueBilled = billed / 100;
+    if (paid != null) out.revenuePaid = paid / 100;
+
+    var revCents = null;
+    if (billed != null && billed > 0) { revCents = billed; out.revenueBasis = 'billed'; }
+    else if (rq != null) { revCents = rq; out.revenueBasis = 'quoted'; }
+    else out.missing.push('no revenue (no quote, PO or billing)');
+
+    var ids = {};
+    orders.forEach(function (o) { ids[o.id] = true; });
+    var entries = (state.costEntries || []).filter(function (e) {
+      return e && !e.archived && ((e.orderId && ids[e.orderId]) || (!e.orderId && dealId && e.dealId === dealId));
+    });
+    out.entries = entries.length;
+    var by = {}, total = 0;
+    COST_CATEGORIES.forEach(function (k) { by[k] = null; });
+    entries.forEach(function (e) {
+      var c = costCents(e.amount);
+      if (c == null) return;
+      var k = COST_CATEGORIES.indexOf(e.category) !== -1 ? e.category : 'outside';
+      by[k] = (by[k] || 0) + c; total += c;
+    });
+    COST_CATEGORIES.forEach(function (k) { out.costActual[k] = by[k] == null ? null : by[k] / 100; });
+    if (entries.length) out.costActual.total = total / 100; else out.missing.push('no cost entries');
+
+    var quotedCost = null;
+    if (quote && Array.isArray(quote.costLines)) quote.costLines.forEach(function (l) { var v = costCents(l && l.amount); if (v != null) quotedCost = (quotedCost || 0) + v; });
+    if (quotedCost != null) { out.costQuoted = quotedCost / 100; if (entries.length) out.costVariance = (total - quotedCost) / 100; }
+
+    if (!order && orders.length > 1) out.missing.push('deal has ' + orders.length + ' orders: costs and billing cover all of them');
+    if (order && dealId && (state.orders || []).filter(function (o) { return o && !o.archived && o.dealId === dealId; }).length > 1) out.missing.push('billing is per deal and this deal has more than one order');
+
+    if (revCents != null && entries.length) {
+      var gross = revCents - total;
+      out.grossMargin = gross / 100;
+      out.grossPct = revCents > 0 ? costFrac(gross / revCents) : null;
+    }
+    if (cs.overheadPct == null) out.missing.push('overheadPct not set');
+    else if (revCents != null) out.overhead = Math.round(revCents * cs.overheadPct) / 100;
+    if (out.grossMargin != null && out.overhead != null) {
+      var net = Math.round(out.grossMargin * 100) - Math.round(out.overhead * 100);
+      out.netMargin = net / 100;
+      out.netPct = revCents > 0 ? costFrac(net / revCents) : null;
+      out.belowTarget = out.netPct != null && out.netPct < cs.netTarget - 1e-9;
+    }
+    return out;
+  }
+
+  function costRevenueOf(m) { return m.revenueBasis === 'billed' ? m.revenueBilled : m.revenueQuoted; }
+
+  // Margin rollup for jobs dated from..to (YYYY-MM-DD, inclusive). A job's date is its newest billing date, else the day
+  // its order was created. Jobs are non-archived orders, plus deals that have cost lines and no order.
+  // Returns totals, net % against the target, counts, and the worst 5 jobs by net %.
+  function computeMarginRollup(state, range) {
+    state = state || {};
+    range = range || {};
+    var cs = costSettings(state);
+    var from = range.from || '0000-01-01', to = range.to || '9999-12-31';
+    var jobs = [], orderDeals = {}, seen = {};
+    (state.orders || []).forEach(function (o) {
+      if (!o || o.archived) return;
+      if (o.dealId) orderDeals[o.dealId] = true;
+      jobs.push({ id: o.id, dealId: o.dealId || null, createdAt: o.createdAt });
+    });
+    (state.costEntries || []).forEach(function (e) {
+      if (!e || e.archived || e.orderId || !e.dealId || orderDeals[e.dealId] || seen[e.dealId]) return;
+      seen[e.dealId] = true;
+      jobs.push({ id: e.dealId, dealId: e.dealId, createdAt: e.createdAt });
+    });
+    var rows = [];
+    jobs.forEach(function (j) {
+      var day = '';
+      (state.billingEntries || []).forEach(function (b) { if (b && !b.voided && j.dealId && b.dealId === j.dealId && b.date && String(b.date) > day) day = String(b.date); });
+      if (!day) day = ptDay(j.createdAt) || '';
+      if (!day || day < from || day > to) return;
+      var m = computeJobMargin(state, j.id);
+      m.date = day;
+      rows.push(m);
+    });
+    var revC = 0, costC = 0, netC = 0, noCosts = 0, under = 0, unknown = 0;
+    rows.forEach(function (m) {
+      if (!m.entries) noCosts += 1;
+      if (m.belowTarget) under += 1;
+      if (m.netMargin == null) { unknown += 1; return; }
+      revC += Math.round(costRevenueOf(m) * 100); netC += Math.round(m.netMargin * 100); costC += Math.round(m.costActual.total * 100);
+    });
+    var netPct = revC > 0 ? costFrac(netC / revC) : null;
+    var missing = [];
+    if (cs.overheadPct == null) missing.push('overheadPct not set');
+    if (noCosts) missing.push(noCosts + ' job' + (noCosts === 1 ? '' : 's') + ' with no cost entries');
+    var worst = rows.filter(function (m) { return m.netPct != null; }).sort(function (a, b) {
+      return (a.netPct - b.netPct) || (a.netMargin - b.netMargin) || String(a.id).localeCompare(String(b.id));
+    }).slice(0, 5).map(function (m) {
+      return { id: m.id, label: m.label, dealId: m.dealId, netPct: m.netPct, netMargin: m.netMargin, revenue: costRevenueOf(m), belowTarget: m.belowTarget };
+    });
+    return { from: from, to: to, netTarget: cs.netTarget, jobs: rows.length, jobsCosted: rows.length - unknown, revenue: revC / 100, costActual: costC / 100, netMargin: revC > 0 ? netC / 100 : null,
+      netPct: netPct, belowTarget: netPct != null && netPct < cs.netTarget - 1e-9, jobsUnderTarget: under, jobsNoCosts: noCosts, jobsUnknown: unknown, worst: worst, missing: missing };
+  }
+
+  // The month so far and the trailing 90 days, in Pacific time. now: ISO time (default now).
+  function computeMarginPeriods(state, now) {
+    var today = ptDay(now || nowIso());
+    var d = new Date(today + 'T12:00:00Z');
+    d.setUTCDate(d.getUTCDate() - 89);
+    return { month: computeMarginRollup(state, { from: today.slice(0, 8) + '01', to: today }), days90: computeMarginRollup(state, { from: d.toISOString().slice(0, 10), to: today }), today: today };
+  }
+
+  // ---------------------------------------------------------------------
+  // Production scheduling (issue #151, ERP-6), V1. Builds on the #139 production tasks: no second task system.
+  // state.machines and state.machineSlots live in the workspace state (like orders and costEntries) and are
+  // copied to the machines / machineSlots collections for the floor roles (no orders, deals or money in the copy).
+  // A slot is a block of press time: machine, start and end (ISO instants, shown in Pacific time), optional
+  // order / deal / sku, optional free-text moldCode (ERP-9 is not built), plannedQty, status, operator.
+  // Scheduling a slot creates four #139 tasks (setup, run, QC, pack) carrying machineSlotId. Cancelling a slot
+  // archives its tasks (archived:true, archivedAt, archivedBy, archiveReason). Nothing is ever deleted.
+  // Only admins create, move or cancel slots (roleCan 'schedule'); production may mark them running or done.
+  // The first running slot of an order advances the ERP-5 order to in_production (reconcileSlotOrders).
+  // ---------------------------------------------------------------------
+  var MACHINE_TYPES = ['compression_press', 'injection', '3d_print', 'oven', 'other'];
+  var MACHINE_TYPE_LABEL = { compression_press: 'Compression press', injection: 'Injection', '3d_print': '3D printer', oven: 'Oven', other: 'Other' };
+  var MACHINE_STATUSES = ['active', 'down', 'maintenance'];
+  var MACHINE_STATUS_LABEL = { active: 'Active', down: 'Down', maintenance: 'Maintenance' };
+  var SLOT_STATUSES = ['planned', 'running', 'done', 'cancelled'];
+  var SLOT_STATUS_LABEL = { planned: 'Planned', running: 'Running', done: 'Done', cancelled: 'Cancelled' };
+  var SLOT_STEPS = ['setup', 'run', 'qc', 'pack'];
+  var SLOT_STEP_LABEL = { setup: 'Set up', run: 'Run', qc: 'QC', pack: 'Pack' };
+  var SLOT_SOURCE = 'machine-schedule';
+  var WEEKDAY_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  var SHIFT_HOURS_DEFAULT = { mon: 8, tue: 8, wed: 8, thu: 8, fri: 8, sat: 0, sun: 0 };
+  // Allowed slot status moves for the floor and the board. Cancelling goes through cancelSlot only.
+  var SLOT_NEXT = { planned: ['running', 'done'], running: ['planned', 'done'], done: ['running'], cancelled: [] };
+  var SLOT_FLOOR_EDIT_FIELDS = ['status', 'actualStart', 'actualEnd', 'updatedAt', 'updatedBy'];
+  var MACHINE_COPY_FIELDS = ['id', 'name', 'type', 'status', 'shiftHours', 'archived', 'updatedAt', 'updatedBy'];
+  var SLOT_COPY_FIELDS = ['id', 'machineId', 'label', 'moldCode', 'start', 'end', 'plannedQty', 'status', 'operator', 'actualStart', 'actualEnd',
+    'archived', 'cancelReason', 'createdAt', 'updatedAt', 'updatedBy', 'source'];
+
+  function ensureScheduleArrays(state) {
+    if (!Array.isArray(state.machines)) state.machines = [];
+    if (!Array.isArray(state.machineSlots)) state.machineSlots = [];
+    ensureArrays(state);
+    return state;
+  }
+
+  function scheduleLog(state, o, entityType, id, action, field, oldV, newV, detail) {
+    ensureArrays(state);
+    state.changeLog.push({
+      id: makeId('chg'), at: o.at, who: o.by || 'schedule', by: o.by || 'schedule', source: o.source || SLOT_SOURCE,
+      action: action, entityType: entityType, entityId: id, field: field || null,
+      oldValue: oldV == null ? null : oldV, newValue: newV == null ? null : newV, detail: detail
+    });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+  }
+
+  // Minutes Pacific time is behind UTC at an instant (480 in winter, 420 in summer).
+  function ptOffsetMin(ms) {
+    var base = Math.floor(ms / 1000) * 1000;
+    var parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(base));
+    var p = {};
+    parts.forEach(function (x) { p[x.type] = x.value; });
+    return Math.round((base - Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second)) / 60000);
+  }
+
+  // A Pacific wall-clock time ('YYYY-MM-DD', 'HH:MM') as an ISO instant. '' when it is not a time.
+  function ptTimeToIso(ymd, hhmm) {
+    var d = isoDayOf(ymd), m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '').trim());
+    if (!d || !m || +m[1] > 24 || +m[2] > 59) return '';
+    var guess = Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10), +m[1], +m[2]);
+    var r = guess + ptOffsetMin(guess) * 60000;
+    var off2 = ptOffsetMin(r);
+    if (guess + off2 * 60000 !== r) r = guess + off2 * 60000;
+    return new Date(r).toISOString();
+  }
+
+  // 'Mon, Nov 16, 8:00 AM' in Pacific time.
+  function ptStamp(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(d);
+  }
+
+  // 'HH:MM' in Pacific time.
+  function ptClock(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }).format(d);
+  }
+
+  function weekdayKey(ymd) { return WEEKDAY_KEYS[new Date(dayNum(ymd) * 86400000).getUTCDay()]; }
+
+  function cleanShiftHours(v, fallback) {
+    var base = fallback || SHIFT_HOURS_DEFAULT, out = {};
+    WEEKDAY_KEYS.forEach(function (k) {
+      var n = v && typeof v === 'object' ? num(v[k]) : null;
+      out[k] = n != null && n >= 0 && n <= 24 ? Math.round(n * 100) / 100 : (base[k] || 0);
+    });
+    return out;
+  }
+
+  function findMachine(state, id) { return (state.machines || []).find(function (m) { return m && m.id === id; }) || null; }
+  function findSlot(state, id) { return (state.machineSlots || []).find(function (s) { return s && s.id === id; }) || null; }
+  function slotIsLive(s) { return !!s && !s.archived && s.status !== 'cancelled'; }
+
+  // f: { name, type, status, shiftHours }. Names are unique among live machines.
+  function newMachine(state, f, o) {
+    f = f || {}; o = o || {};
+    ensureScheduleArrays(state);
+    var name = String(f.name || '').trim().replace(/\s+/g, ' ');
+    if (!name) throw new Error('Give the machine a name.');
+    if (state.machines.some(function (m) { return m && !m.archived && String(m.name).toLowerCase() === name.toLowerCase(); })) throw new Error('There is already a machine called ' + name + '.');
+    var at = o.at || nowIso();
+    var m = {
+      id: makeId('mch'), name: name, type: MACHINE_TYPES.indexOf(f.type) !== -1 ? f.type : 'other',
+      status: MACHINE_STATUSES.indexOf(f.status) !== -1 ? f.status : 'active', shiftHours: cleanShiftHours(f.shiftHours),
+      archived: false, createdAt: at, updatedAt: at, updatedBy: o.by || null, source: o.source || SLOT_SOURCE
+    };
+    state.machines.push(m);
+    scheduleLog(state, { at: at, by: o.by, source: o.source }, 'machine', m.id, 'create', null, null, m.name, 'Added machine: ' + m.name + ' (' + MACHINE_TYPE_LABEL[m.type] + ')');
+    return m;
+  }
+
+  // patch: any of { name, type, status, shiftHours }. Returns the machine.
+  function updateMachine(state, m, patch, o) {
+    patch = patch || {}; o = o || {};
+    ensureScheduleArrays(state);
+    if (!m) throw new Error('Machine not found.');
+    var at = o.at || nowIso(), changed = [];
+    if (patch.name !== undefined) {
+      var name = String(patch.name || '').trim().replace(/\s+/g, ' ');
+      if (!name) throw new Error('Give the machine a name.');
+      if (name !== m.name) {
+        if (state.machines.some(function (x) { return x && x !== m && !x.archived && String(x.name).toLowerCase() === name.toLowerCase(); })) throw new Error('There is already a machine called ' + name + '.');
+        changed.push(['name', m.name, name]); m.name = name;
+      }
+    }
+    if (patch.type !== undefined && patch.type !== m.type) {
+      if (MACHINE_TYPES.indexOf(patch.type) === -1) throw new Error('Unknown machine type.');
+      changed.push(['type', m.type, patch.type]); m.type = patch.type;
+    }
+    if (patch.status !== undefined && patch.status !== m.status) {
+      if (MACHINE_STATUSES.indexOf(patch.status) === -1) throw new Error('Unknown machine status.');
+      changed.push(['status', m.status, patch.status]); m.status = patch.status;
+    }
+    if (patch.shiftHours !== undefined) {
+      var sh = cleanShiftHours(patch.shiftHours, m.shiftHours);
+      if (JSON.stringify(sh) !== JSON.stringify(m.shiftHours)) { changed.push(['shiftHours', JSON.stringify(m.shiftHours), JSON.stringify(sh)]); m.shiftHours = sh; }
+    }
+    if (!changed.length) return m;
+    m.updatedAt = at; m.updatedBy = o.by || null; m.source = o.source || SLOT_SOURCE;
+    changed.forEach(function (c) {
+      scheduleLog(state, { at: at, by: o.by, source: o.source }, 'machine', m.id, 'update', c[0], c[1], c[2], m.name + ': ' + c[0] + ' ' + c[1] + ' to ' + c[2]);
+    });
+    return m;
+  }
+
+  // Archives a machine (never deleted). Needs a reason, and no planned or running slots left on it.
+  function archiveMachine(state, m, reason, o) {
+    o = o || {};
+    ensureScheduleArrays(state);
+    if (!m) throw new Error('Machine not found.');
+    reason = String(reason || '').trim();
+    if (!reason) throw new Error('Say why (a reason is needed).');
+    if (state.machineSlots.some(function (s) { return slotIsLive(s) && s.machineId === m.id && s.status !== 'done'; })) throw new Error('Move or cancel the slots on ' + m.name + ' first.');
+    var at = o.at || nowIso();
+    m.archived = true; m.archivedAt = at; m.archivedBy = o.by || null; m.archiveReason = reason;
+    m.updatedAt = at; m.updatedBy = o.by || null;
+    scheduleLog(state, { at: at, by: o.by, source: o.source }, 'machine', m.id, 'archive', 'archived', false, true, 'Archived machine ' + m.name + ': ' + reason);
+    return m;
+  }
+
+  // slot: { id?, machineId, start, end, moldCode? } with ISO start and end. Pure: reads state.machines and
+  // state.machineSlots, changes nothing. o.ignoreId skips one slot (the one being moved).
+  // Returns { ok, conflicts: [{ type, message, slotId? }], message }. Types: invalid, machine_down, overlap, mold_in_use.
+  // Blocked: end not after start, machine down, in maintenance or archived, overlap with another live slot
+  // on the same machine, and the same moldCode (when set) booked on another machine in that window.
+  function checkSlotConflict(state, slot, o) {
+    o = o || {};
+    slot = slot || {};
+    var out = [];
+    function fail(type, message, slotId) { out.push({ type: type, message: message, slotId: slotId || null }); }
+    var s = Date.parse(slot.start), e = Date.parse(slot.end);
+    var machine = (state.machines || []).find(function (m) { return m && m.id === slot.machineId; });
+    if (!machine) fail('invalid', 'Pick a machine.');
+    if (isNaN(s) || isNaN(e)) fail('invalid', 'Pick a start and an end time.');
+    else if (e <= s) fail('invalid', 'The end must be after the start.');
+    if (out.length) return { ok: false, conflicts: out, message: out.map(function (c) { return c.message; }).join(' ') };
+    if (machine.archived) fail('machine_down', machine.name + ' is archived. Pick another machine.');
+    else if (machine.status !== 'active') fail('machine_down', machine.name + ' is ' + (MACHINE_STATUS_LABEL[machine.status] || machine.status).toLowerCase() + '. Pick another machine or set it back to active first.');
+    var mold = String(slot.moldCode || '').trim().toLowerCase();
+    var ignore = o.ignoreId || slot.id || null;
+    (state.machineSlots || []).forEach(function (x) {
+      if (!slotIsLive(x) || x.id === ignore) return;
+      var xs = Date.parse(x.start), xe = Date.parse(x.end);
+      if (isNaN(xs) || isNaN(xe) || !(s < xe && xs < e)) return;
+      if (x.machineId === slot.machineId) {
+        fail('overlap', machine.name + ' is already booked ' + ptStamp(x.start) + ' to ' + ptStamp(x.end) + (x.label ? ' for ' + x.label : '') + '. Pick another time or machine.', x.id);
+      } else if (mold && String(x.moldCode || '').trim().toLowerCase() === mold) {
+        var other = findMachine(state, x.machineId);
+        fail('mold_in_use', 'Mold ' + String(slot.moldCode).trim() + ' is already in use on ' + (other ? other.name : 'another machine') + ' ' + ptStamp(x.start) + ' to ' + ptStamp(x.end) + '.', x.id);
+      }
+    });
+    return { ok: !out.length, conflicts: out, message: out.map(function (c) { return c.message; }).join(' ') };
+  }
+
+  // Start and end from f: { start, end } (ISO) or { day, startTime, endTime } (Pacific). Returns { start, end } or { error }.
+  function slotTimes(f) {
+    var start = f.start, end = f.end;
+    if (f.day) {
+      start = ptTimeToIso(f.day, f.startTime);
+      end = ptTimeToIso(f.endDay || f.day, f.endTime);
+    }
+    if (!start || isNaN(Date.parse(start)) || !end || isNaN(Date.parse(end))) return { error: 'Pick a start and an end time.' };
+    return { start: new Date(Date.parse(start)).toISOString(), end: new Date(Date.parse(end)).toISOString() };
+  }
+
+  function slotLabelFor(state, f, order) {
+    if (f.label) return String(f.label).trim().slice(0, 120);
+    var deal = f.dealId ? (state.deals || []).find(function (d) { return d && d.id === f.dealId; }) : null;
+    var sku = f.skuId ? (state.skus || []).find(function (x) { return x && x.id === f.skuId; }) : null;
+    var cust = order && order.customerId ? (state.customers || []).find(function (c) { return c && c.id === order.customerId; }) : null;
+    if (!cust && deal && deal.customerId) cust = (state.customers || []).find(function (c) { return c && c.id === deal.customerId; });
+    var what = sku ? [sku.code, sku.name || sku.title].filter(Boolean).join(' ') : (deal ? (deal.title || deal.company || '') : '');
+    return [cust ? cust.name : (deal && deal.company) || '', what].filter(Boolean).filter(function (x, i, a) { return a.indexOf(x) === i; }).join(': ').slice(0, 120);
+  }
+
+  function slotTaskTitle(step, machine, slot) {
+    return SLOT_STEP_LABEL[step] + (step === 'setup' || step === 'run' ? ' on ' + (machine ? machine.name : 'machine') : '') +
+      (step === 'setup' && slot.moldCode ? ' (mold ' + slot.moldCode + ')' : '') + (slot.label ? ': ' + slot.label : '');
+  }
+
+  function slotLastDay(slot) { return ptDay(new Date(Date.parse(slot.end) - 1).toISOString()); }
+
+  function slotLiveTasks(state, slot) {
+    return (state.tasks || []).filter(function (t) { return t && t.machineSlotId === slot.id && !t.archived; });
+  }
+
+  // Creates the four #139 tasks for a slot, except any step that already has a live task (safe to call again).
+  // Setup and run are scheduled on the slot's first Pacific day, QC and pack on its last. Returns the new tasks.
+  function generateSlotTasks(state, slot, o) {
+    o = o || {};
+    var machine = findMachine(state, slot.machineId);
+    var first = ptDay(slot.start), last = slotLastDay(slot);
+    var have = {};
+    slotLiveTasks(state, slot).forEach(function (t) { have[t.slotStep] = true; });
+    var made = [];
+    SLOT_STEPS.forEach(function (step) {
+      if (have[step]) return;
+      var day = step === 'setup' || step === 'run' ? first : last;
+      var t = newProductionTask(state, {
+        title: slotTaskTitle(step, machine, slot),
+        type: step === 'setup' ? (machine && machine.type === '3d_print' ? 'other' : 'mold_prep') : step === 'run' ? (machine && machine.type === '3d_print' ? '3d_print' : 'production_run') : step === 'qc' ? 'qc' : 'shipping_prep',
+        assignee: slot.operator, scheduledDate: day, dueDate: day, qty: step === 'setup' ? null : slot.plannedQty,
+        jobRef: slot.dealId || slot.orderId || null, part: slot.label || '', dealId: slot.dealId || null, entityType: 'lead',
+        notes: (machine ? machine.name + ', ' : '') + ptStamp(slot.start) + ' to ' + ptStamp(slot.end)
+      }, { by: o.by, at: o.at, source: SLOT_SOURCE });
+      t.machineSlotId = slot.id; t.slotStep = step;
+      made.push(t);
+    });
+    return made;
+  }
+
+  // f: { machineId, day, startTime, endTime } (Pacific) or { machineId, start, end } (ISO); optional orderId, dealId,
+  // skuId, moldCode, plannedQty, operator, label. Throws an Error with the reason when the slot is blocked
+  // (err.conflicts has the list). Returns { slot, tasks }.
+  function scheduleSlot(state, f, o) {
+    f = f || {}; o = o || {};
+    ensureScheduleArrays(state);
+    if (o.role && !roleCan(o.role, 'schedule')) throw new Error('Only an admin can schedule machine time.');
+    var times = slotTimes(f);
+    if (times.error) throw new Error(times.error);
+    var orderId = String(f.orderId || '').trim(), dealId = String(f.dealId || '').trim(), skuId = String(f.skuId || '').trim();
+    var order = orderId ? (state.orders || []).find(function (x) { return x && x.id === orderId; }) : null;
+    if (orderId && !order) throw new Error('Order not found.');
+    if (order && !dealId && order.dealId) dealId = order.dealId;
+    if (dealId && !(state.deals || []).some(function (d) { return d && d.id === dealId; })) throw new Error('Deal not found.');
+    var qty = num(f.plannedQty);
+    if (qty != null && qty < 0) throw new Error('Planned qty cannot be negative.');
+    var at = o.at || nowIso();
+    var slot = {
+      id: makeId('slot'), machineId: String(f.machineId || ''), orderId: orderId || null, dealId: dealId || null, skuId: skuId || null,
+      moldCode: String(f.moldCode || '').trim().slice(0, 40) || null, start: times.start, end: times.end, plannedQty: qty,
+      status: 'planned', operator: String(f.operator || '').trim() || null, label: '', notes: String(f.notes || '').trim() || null,
+      actualStart: null, actualEnd: null, archived: false, createdAt: at, updatedAt: at, updatedBy: o.by || null, source: o.source || SLOT_SOURCE
+    };
+    slot.label = slotLabelFor(state, { label: f.label, dealId: dealId, skuId: skuId }, order);
+    var res = checkSlotConflict(state, slot);
+    if (!res.ok) { var err = new Error(res.message); err.conflicts = res.conflicts; throw err; }
+    state.machineSlots.push(slot);
+    var machine = findMachine(state, slot.machineId);
+    scheduleLog(state, { at: at, by: o.by, source: o.source }, 'machineSlot', slot.id, 'create', null, null, slot.label || slot.id,
+      'Scheduled ' + (machine ? machine.name : 'machine') + ' ' + ptStamp(slot.start) + ' to ' + ptStamp(slot.end) + (slot.label ? ' for ' + slot.label : ''));
+    var tasks = generateSlotTasks(state, slot, { by: o.by, at: at });
+    return { slot: slot, tasks: tasks };
+  }
+
+  // Moves or edits a planned slot. f: any of { machineId, day, startTime, endTime | start, end, moldCode, plannedQty, operator }.
+  // Re-checks conflicts (ignoring the slot itself). Its live tasks follow: dates, machine name, qty and operator.
+  function updateSlot(state, slot, f, o) {
+    f = f || {}; o = o || {};
+    ensureScheduleArrays(state);
+    if (!slot) throw new Error('Slot not found.');
+    if (o.role && !roleCan(o.role, 'schedule')) throw new Error('Only an admin can move machine time.');
+    if (slot.status !== 'planned') throw new Error('Only planned slots can be changed. This one is ' + (SLOT_STATUS_LABEL[slot.status] || slot.status).toLowerCase() + '.');
+    var at = o.at || nowIso();
+    var next = {
+      id: slot.id, machineId: f.machineId !== undefined ? String(f.machineId) : slot.machineId, start: slot.start, end: slot.end,
+      moldCode: f.moldCode !== undefined ? (String(f.moldCode || '').trim().slice(0, 40) || null) : slot.moldCode
+    };
+    if (f.day || f.start || f.end) {
+      var times = slotTimes(f);
+      if (times.error) throw new Error(times.error);
+      next.start = times.start; next.end = times.end;
+    }
+    var res = checkSlotConflict(state, next, { ignoreId: slot.id });
+    if (!res.ok) { var err = new Error(res.message); err.conflicts = res.conflicts; throw err; }
+    var qty = f.plannedQty !== undefined ? num(f.plannedQty) : slot.plannedQty;
+    if (qty != null && qty < 0) throw new Error('Planned qty cannot be negative.');
+    var operator = f.operator !== undefined ? (String(f.operator || '').trim() || null) : slot.operator;
+    var before = { machineId: slot.machineId, start: slot.start, end: slot.end, moldCode: slot.moldCode, plannedQty: slot.plannedQty, operator: slot.operator };
+    slot.machineId = next.machineId; slot.start = next.start; slot.end = next.end; slot.moldCode = next.moldCode; slot.plannedQty = qty; slot.operator = operator;
+    var changed = Object.keys(before).filter(function (k) { return String(before[k] == null ? '' : before[k]) !== String(slot[k] == null ? '' : slot[k]); });
+    if (!changed.length) return slot;
+    slot.updatedAt = at; slot.updatedBy = o.by || null;
+    var machine = findMachine(state, slot.machineId);
+    scheduleLog(state, { at: at, by: o.by, source: o.source }, 'machineSlot', slot.id, 'update', changed.join(','), changed.map(function (k) { return before[k]; }).join(','), changed.map(function (k) { return slot[k]; }).join(','),
+      'Changed slot on ' + (machine ? machine.name : 'machine') + ' ' + ptStamp(slot.start) + ' to ' + ptStamp(slot.end) + ' (' + changed.join(', ') + ')');
+    var first = ptDay(slot.start), last = slotLastDay(slot);
+    slotLiveTasks(state, slot).forEach(function (t) {
+      if (t.status === 'done') return;
+      var day = t.slotStep === 'setup' || t.slotStep === 'run' ? first : last;
+      if (t.scheduledDate !== day || t.dueDate !== day) {
+        var from = t.scheduledDate || null;
+        t.scheduledDate = day; t.dueDate = day;
+        productionLog(state, { at: at, by: o.by, source: SLOT_SOURCE }, t, 'update', 'scheduledDate', from, day, t.title + ': moved to ' + day);
+      }
+      t.title = slotTaskTitle(t.slotStep, machine, slot);
+      if (t.slotStep !== 'setup') t.qty = slot.plannedQty;
+      t.assignee = slot.operator || PRODUCTION_DEFAULT_ASSIGNEE;
+      t.updatedAt = at; t.updatedBy = o.by || null;
+    });
+    return slot;
+  }
+
+  // Cancels a planned or running slot and archives its generated tasks (archived:true, never deleted). Needs a reason.
+  function cancelSlot(state, slot, reason, o) {
+    o = o || {};
+    ensureScheduleArrays(state);
+    if (!slot) throw new Error('Slot not found.');
+    if (o.role && !roleCan(o.role, 'schedule')) throw new Error('Only an admin can cancel machine time.');
+    if (slot.status === 'cancelled') return { slot: slot, archived: [] };
+    if (slot.status === 'done') throw new Error('A finished slot cannot be cancelled.');
+    reason = String(reason || '').trim();
+    if (!reason) throw new Error('Say why (a reason is needed).');
+    var at = o.at || nowIso();
+    var from = slot.status;
+    slot.status = 'cancelled'; slot.cancelledAt = at; slot.cancelledBy = o.by || null; slot.cancelReason = reason;
+    slot.updatedAt = at; slot.updatedBy = o.by || null;
+    scheduleLog(state, { at: at, by: o.by, source: o.source }, 'machineSlot', slot.id, 'update', 'status', from, 'cancelled', 'Cancelled slot ' + (slot.label || slot.id) + ': ' + reason);
+    var archived = [];
+    slotLiveTasks(state, slot).forEach(function (t) {
+      t.archived = true; t.archivedAt = at; t.archivedBy = o.by || null; t.archiveReason = 'Slot cancelled: ' + reason;
+      t.updatedAt = at; t.updatedBy = o.by || null;
+      productionLog(state, { at: at, by: o.by, source: SLOT_SOURCE }, t, 'archive', 'archived', false, true, t.title + ': archived (slot cancelled)');
+      archived.push(t);
+    });
+    return { slot: slot, archived: archived };
+  }
+
+  // Mark a slot running or done (or undo). Admin, staff and production may. Returns the slot.
+  function setSlotStatus(state, slot, status, o) {
+    o = o || {};
+    ensureScheduleArrays(state);
+    if (!slot) throw new Error('Slot not found.');
+    if (o.role && !roleCan(o.role, 'schedule-run')) throw new Error('View only.');
+    if (SLOT_STATUSES.indexOf(status) === -1 || status === 'cancelled') throw new Error('Unknown status.');
+    var from = slot.status || 'planned';
+    if (from === status) return slot;
+    if ((SLOT_NEXT[from] || []).indexOf(status) === -1) throw new Error('Cannot go from ' + from + ' to ' + status + '.');
+    var at = o.at || nowIso();
+    slot.status = status;
+    if (status === 'running' || status === 'done') { if (!slot.actualStart) slot.actualStart = at; }
+    if (status === 'done') slot.actualEnd = at;
+    if (status === 'planned') slot.actualStart = null;
+    if (status !== 'done') slot.actualEnd = null;
+    slot.updatedAt = at; slot.updatedBy = o.by || null;
+    scheduleLog(state, { at: at, by: o.by, source: o.source }, 'machineSlot', slot.id, 'update', 'status', from, status,
+      (slot.label || slot.id) + ': ' + SLOT_STATUS_LABEL[from] + ' to ' + SLOT_STATUS_LABEL[status]);
+    reconcileSlotOrders(state, { by: o.by, at: at });
+    return slot;
+  }
+
+  // ERP-5: an order whose first slot has started (running or done) moves to in_production, once. Forward only,
+  // and only an order still before that step. Runs on the admin session; floor sessions have no orders.
+  // Returns the number of orders advanced.
+  function reconcileSlotOrders(state, o) {
+    o = o || {};
+    var n = 0;
+    (state.orders || []).forEach(function (order) {
+      if (!order || (order.flow && order.flow.in_production)) return;
+      if (orderStepRank(order.currentStep) >= orderStepRank('in_production')) return;
+      var started = (state.machineSlots || []).filter(function (s) { return slotIsLive(s) && s.orderId === order.id && (s.status === 'running' || s.status === 'done'); });
+      if (!started.length) return;
+      started.sort(function (a, b) { return String(a.actualStart || a.start).localeCompare(String(b.actualStart || b.start)); });
+      var first = started[0], at = first.actualStart || o.at || nowIso();
+      var res = advanceOrder(order, { type: 'job_started', at: at, by: o.by || 'machine-schedule', source: SLOT_SOURCE, evidenceId: 'slot:' + first.id },
+        { po: orderPo(state, order), sla: orderSlaMap(state) });
+      if (res.status === 'applied' && res.moved) {
+        n += 1;
+        scheduleLog(state, { at: o.at || at, by: o.by, source: SLOT_SOURCE }, 'order', order.id, 'update', 'currentStep', res.from, res.to,
+          'Order moved to ' + ORDER_STEP_LABEL[res.to] + ': first machine slot started');
+      }
+    });
+    return n;
+  }
+
+  // Floor edits (machineSlots docs newer than the CRM copy) come back into state.machineSlots: status and actual
+  // times only, with a change log entry. A cancelled slot stays cancelled. Then orders are reconciled.
+  // Returns the number of slots changed.
+  function mergeSlotEdits(state, floorSlots, o) {
+    o = o || {};
+    var n = 0;
+    (floorSlots || []).forEach(function (f) {
+      if (!f || !f.id) return;
+      var s = findSlot(state, f.id);
+      if (!s || s.status === 'cancelled' || !f.updatedAt || String(f.updatedAt) <= String(s.updatedAt || '')) return;
+      if (['planned', 'running', 'done'].indexOf(f.status) === -1 || f.status === s.status) return;
+      var from = s.status || 'planned';
+      SLOT_FLOOR_EDIT_FIELDS.forEach(function (k) { if (f[k] !== undefined) s[k] = f[k]; });
+      scheduleLog(state, { at: f.updatedAt, by: f.updatedBy, source: o.source || 'production-role' }, 'machineSlot', s.id, 'update', 'status', from, s.status,
+        (s.label || s.id) + ' (floor): ' + SLOT_STATUS_LABEL[from] + ' to ' + SLOT_STATUS_LABEL[s.status]);
+      n += 1;
+    });
+    if (n) reconcileSlotOrders(state, { by: o.by || 'production-role', at: nowIso() });
+    return n;
+  }
+
+  // Hours of a slot that fall on one Pacific day.
+  function slotHoursOnDay(slot, ymd) {
+    var a = Date.parse(ptTimeToIso(ymd, '00:00')), b = Date.parse(ptTimeToIso(todayAddDays(ymd, 1), '00:00'));
+    var s = Math.max(a, Date.parse(slot.start)), e = Math.min(b, Date.parse(slot.end));
+    return e > s ? (e - s) / 3600000 : 0;
+  }
+
+  function round2(x) { return Math.round(x * 100) / 100; }
+
+  // Hours booked vs available per machine for the 7 days from startYmd. Available is the machine's shiftHours
+  // for those weekdays, and 0 while the machine is down or in maintenance. Cancelled slots do not count.
+  // Returns [{ machineId, name, status, booked, available, pct, over, days: [{ date, booked, available }] }].
+  function weekCapacity(state, startYmd) {
+    var start = isoDayOf(startYmd);
+    var dates = [];
+    for (var i = 0; i < 7; i++) dates.push(todayAddDays(start, i));
+    return (state.machines || []).filter(function (m) { return m && !m.archived; }).map(function (m) {
+      var days = dates.map(function (d) {
+        var booked = 0;
+        (state.machineSlots || []).forEach(function (s) { if (slotIsLive(s) && s.machineId === m.id) booked += slotHoursOnDay(s, d); });
+        var avail = m.status === 'active' ? (num((m.shiftHours || SHIFT_HOURS_DEFAULT)[weekdayKey(d)]) || 0) : 0;
+        return { date: d, booked: round2(booked), available: round2(avail) };
+      });
+      var booked = round2(days.reduce(function (a, d) { return a + d.booked; }, 0)), available = round2(days.reduce(function (a, d) { return a + d.available; }, 0));
+      return { machineId: m.id, name: m.name, status: m.status, booked: booked, available: available, pct: available > 0 ? Math.round(booked / available * 100) : null, over: booked > available + 0.001, days: days };
+    });
+  }
+
+  // The board: machines as rows, 7 days as columns. A slot shows on every Pacific day it touches. Cancelled slots are left out.
+  function scheduleWeek(state, startYmd) {
+    var start = isoDayOf(startYmd);
+    var dates = [];
+    for (var i = 0; i < 7; i++) dates.push(todayAddDays(start, i));
+    return {
+      dates: dates,
+      rows: (state.machines || []).filter(function (m) { return m && !m.archived; }).map(function (m) {
+        return {
+          machine: m,
+          days: dates.map(function (d) {
+            var slots = (state.machineSlots || []).filter(function (s) {
+              return slotIsLive(s) && s.machineId === m.id && ptDay(s.start) <= d && slotLastDay(s) >= d;
+            }).sort(function (a, b) { return String(a.start).localeCompare(String(b.start)); });
+            return { date: d, slots: slots };
+          })
+        };
+      })
+    };
+  }
+
+  // The copy the floor roles read: machines and slots with no order, deal or sku links, no notes, no money.
+  function pickFields(o, keys) { var r = {}; keys.forEach(function (k) { r[k] = o[k] === undefined ? null : o[k]; }); return r; }
+  function deriveScheduleView(state) {
+    return {
+      machines: (state.machines || []).filter(function (m) { return m && m.id; }).map(function (m) { return pickFields(m, MACHINE_COPY_FIELDS); }),
+      slots: (state.machineSlots || []).filter(function (s) { return s && s.id; }).map(function (s) { return pickFields(s, SLOT_COPY_FIELDS); })
+    };
+  }
+
+  // The state a floor session works on: the menu structure it already has, with no CRM records, plus the
+  // derived production copy. settings.floor marks it; it is never written to workspace/main.
+  var FLOOR_EMPTY_KEYS = ['deals', 'customers', 'contacts', 'projects', 'skus', 'skuEvents', 'files', 'proposals', 'materials',
+    'materialLines', 'vendors', 'vendorQuotes', 'customerQuotes', 'customerPos', 'billingEntries', 'orders', 'costEntries', 'shipments', 'shippingLabels', 'changeLog'];
+  var FLOOR_KEEP_KEYS = ['version', 'areas', 'sections', 'stages', 'stageLabels'];
+  function floorState(base, floorTasks, floorJobs, floorMachines, floorSlots) {
+    var b = base || {}, s = {};
+    FLOOR_KEEP_KEYS.forEach(function (k) { if (b[k] !== undefined) s[k] = JSON.parse(JSON.stringify(b[k])); });
+    s.settings = {};
+    Object.keys(b.settings || {}).forEach(function (k) { if (k !== 'storage' && typeof b.settings[k] === 'boolean') s.settings[k] = b.settings[k]; });
+    FLOOR_EMPTY_KEYS.forEach(function (k) { s[k] = []; });
+    s.tasks = (floorTasks || []).map(function (t) { return Object.assign({}, t); });
+    s.floorJobs = (floorJobs || []).map(function (j) { return Object.assign({}, j); });
+    s.machines = (floorMachines || []).map(function (m) { return Object.assign({}, m); });
+    s.machineSlots = (floorSlots || []).map(function (x) { return Object.assign({}, x); });
+    s.settings = Object.assign({}, s.settings || {}, { floor: true });
+    return s;
+  }
+
+  // ---------------------------------------------------------------------
+  // Shipping log (issue #155, ERP-10), Phase 1. state.shipments lives in the workspace state beside state.orders
+  // and state.costEntries. Each shipment belongs to one order (PO lines and qty), gets a packing list number
+  // (PL-000123) minted from state.settings.packingListSeq and is stored in the same save as the shipment, so the
+  // stale-save guard (and the Function's transaction on workspace/main) is what keeps two mints from colliding.
+  // Numbers are never reused: a void keeps the record with voided, voidReason, voidedAt, voidedBy.
+  // A shipment adds to the ERP-5 per-line qtyShipped counters; the order moves to Shipped only when every PO line is
+  // covered (the existing advanceOrder rules). The label cost becomes a freight cost line (ERP-8). Matrix never
+  // buys a label and never touches email here. Not built yet: lots (ERP-7), quarantine (ERP-9), delivered tracking.
+  // ---------------------------------------------------------------------
+  var SHIPMENT_STATUSES = ['label_created', 'in_transit', 'delivered', 'exception'];
+  var SHIPMENT_STATUS_LABEL = { label_created: 'Label created', in_transit: 'In transit', delivered: 'Delivered', exception: 'Exception' };
+  var SHIPMENT_SOURCES = ['manual', 'pirateship-email', 'events-api'];
+
+  function packingNoSeq(no) { var m = /^PL-(\d+)$/.exec(String(no || '')); return m ? parseInt(m[1], 10) : 0; }
+  function formatPackingNo(n) { var s = String(n); while (s.length < 6) s = '0' + s; return 'PL-' + s; }
+
+  // Next packing list number. Looks at the counter and at every shipment (voided ones too), so a number is never reused.
+  function mintPackingNo(state) {
+    ensureArrays(state);
+    if (!Array.isArray(state.shipments)) state.shipments = [];
+    var max = Number(state.settings.packingListSeq) || 0;
+    state.shipments.forEach(function (s) { max = Math.max(max, packingNoSeq(s && s.packingListNo)); });
+    state.settings.packingListSeq = max + 1;
+    return formatPackingNo(max + 1);
+  }
+
+  function shipmentsForOrder(state, orderId) {
+    return (state.shipments || []).filter(function (s) { return s && s.orderId === orderId; })
+      .sort(function (a, b) { return String(a.packingListNo).localeCompare(String(b.packingListNo)); });
+  }
+
+  // Shipped qty left on each PO line of an order: [{ lineId, lineNo, skuId, qty, shipped, left }].
+  function shipmentLinesLeft(state, order) {
+    var po = orderPo(state, order), ls = orderLines(order);
+    return ((po && po.lines) || []).map(function (l) {
+      var q = num(l.qty) || 0, sh = Number((ls[l.id] || {}).qtyShipped) || 0;
+      return { lineId: l.id, lineNo: l.lineNo || '', skuId: l.skuId || null, qty: q, shipped: sh, left: Math.max(0, q - sh) };
+    });
+  }
+
+  function cleanShipText(v, max) { return String(v == null ? '' : v).trim().replace(/\s+/g, ' ').slice(0, max); }
+
+  function shipLog(state, at, by, actedFor, source, action, shp, field, oldV, newV, detail, evidence) {
+    state.changeLog.push({
+      id: makeId('chg'), at: at, who: by, by: by, actedFor: actedFor || null, source: source, action: action, entityType: 'shipment', entityId: shp.id,
+      field: field || null, oldValue: oldV === undefined ? null : oldV, newValue: newV === undefined ? null : newV, evidence: evidence || null, detail: detail
+    });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+  }
+
+  // Logs one shipment. input: { orderId, lines: [{ lineId | lineNo, qty }], carrier, service, trackingNumber, labelCost,
+  // shipDate, status, evidence: { gmailMessageId } }. ctx: { by, actedFor, source, at }.
+  // Returns { shipment, order, warnings } or { error }, or { duplicate: shipment } when the same evidence or tracking
+  // number is already logged. Changes nothing on error.
+  function addShipment(state, input, ctx) {
+    ctx = ctx || {}; input = input || {};
+    ensureArrays(state);
+    if (!Array.isArray(state.shipments)) state.shipments = [];
+    if (!Array.isArray(state.orders)) state.orders = [];
+    var order = state.orders.find(function (o) { return o && o.id === input.orderId && !o.archived; });
+    if (!order) return { error: 'Order not found: ' + (input.orderId || '(none)') };
+    var at = ctx.at || nowIso(), by = ctx.by || 'user';
+    var source = SHIPMENT_SOURCES.indexOf(ctx.source) !== -1 ? ctx.source : (ctx.source || 'manual');
+    var po = orderPo(state, order), poLines = (po && po.lines) || [];
+    var ls = orderLines(order);
+    var given = Array.isArray(input.lines) ? input.lines.filter(function (x) { return x && typeof x === 'object'; }) : [];
+    var lines = [], seen = {};
+    if (poLines.length) {
+      if (!given.length) return { error: 'Pick at least one PO line and a qty' };
+      for (var i = 0; i < given.length; i++) {
+        var g = given[i], l = orderFindLine(poLines, g), q = num(g.qty);
+        if (!l) return { error: 'PO line not found: ' + String(g.lineId || g.lineNo || '?') };
+        if (q == null || q <= 0 || Math.floor(q) !== q) return { error: 'Qty must be a whole number above 0 for line ' + (l.lineNo || l.id) };
+        if (seen[l.id]) return { error: 'Line ' + (l.lineNo || l.id) + ' is listed twice' };
+        seen[l.id] = true;
+        var left = (num(l.qty) || 0) - (Number((ls[l.id] || {}).qtyShipped) || 0);
+        if (q > left) return { error: 'Only ' + Math.max(0, left) + ' left to ship on line ' + (l.lineNo || l.id) };
+        lines.push({ lineId: l.id, lineNo: l.lineNo || '', skuId: l.skuId || null, qty: q });
+      }
+    }
+    var carrier = cleanShipText(input.carrier, 60);
+    if (!carrier) return { error: 'Add a carrier' };
+    var tracking = cleanShipText(input.trackingNumber, 80).replace(/\s+/g, '');
+    var labelCost = input.labelCost === '' || input.labelCost == null ? null : num(input.labelCost);
+    if (input.labelCost !== '' && input.labelCost != null && (labelCost == null || labelCost < 0 || labelCost > 1e6)) return { error: 'Label cost must be 0 or more' };
+    var shipDate = String(input.shipDate || '').trim() || ptDay(at);
+    if (!isIsoDay(shipDate)) return { error: 'Ship date must be YYYY-MM-DD' };
+    var status = input.status || 'label_created';
+    if (SHIPMENT_STATUSES.indexOf(status) === -1) return { error: 'status must be one of: ' + SHIPMENT_STATUSES.join(', ') };
+    var evd = input.evidence && typeof input.evidence === 'object' && input.evidence.gmailMessageId ? { gmailMessageId: cleanShipText(input.evidence.gmailMessageId, 200) } : null;
+    var dup = state.shipments.find(function (s) {
+      if (!s || s.voided) return false;
+      if (evd && s.evidence && s.evidence.gmailMessageId === evd.gmailMessageId) return true;
+      return !!tracking && s.trackingNumber === tracking;
+    });
+    if (dup) return { duplicate: dup };
+
+    var shp = {
+      id: makeId('shp'), orderId: order.id, dealId: order.dealId || null, customerId: order.customerId || null, poId: order.poId || null,
+      lines: lines, packingListNo: mintPackingNo(state), carrier: carrier, service: cleanShipText(input.service, 80), trackingNumber: tracking,
+      labelCost: labelCost, shipDate: shipDate, status: status, source: source, evidence: evd, costEntryId: null,
+      voided: false, createdAt: at, createdBy: by, updatedAt: at, updatedBy: by
+    };
+    state.shipments.push(shp);
+    var warnings = [];
+    // ERP-5: per-line counters; the step moves only when every line is covered.
+    if (lines.length) orderApplyCounters(order, po, { type: 'shipped', lines: lines.map(function (x) { return { lineId: x.lineId, qty: x.qty }; }) }, warnings);
+    var t = orderTotals(order, po);
+    var complete = poLines.length ? t.allShipped : true;
+    var stepFrom = order.currentStep;
+    if (complete) {
+      advanceOrder(order, { type: 'shipped', at: at, by: by, source: source, evidenceId: 'shipment:' + shp.id }, { po: po, sla: orderSlaMap(state) });
+      shipLog(state, at, by, ctx.actedFor, source, 'order-step', { id: order.id }, 'currentStep', stepFrom, order.currentStep,
+        'All PO lines shipped with ' + shp.packingListNo + (stepFrom !== order.currentStep ? ': ' + ORDER_STEP_LABEL[stepFrom] + ' to ' + ORDER_STEP_LABEL[order.currentStep] : ''), 'shipment:' + shp.id);
+      state.changeLog[state.changeLog.length - 1].entityType = 'order';
+    } else {
+      order.partial = Object.assign({}, order.partial, { shipped: t.anyShipped && !t.allShipped });
+      order.updatedAt = at;
+    }
+    if (labelCost != null && labelCost > 0) {
+      var cost = addCostEntry(state, { orderId: order.id, category: 'freight', description: 'Shipping ' + shp.packingListNo + ' ' + carrier, amount: labelCost, date: shipDate },
+        { by: by, actedFor: ctx.actedFor, source: source, at: at, evidence: evd ? 'gmail:' + evd.gmailMessageId : 'shipment:' + shp.id });
+      if (cost.entry) shp.costEntryId = cost.entry.id; else warnings.push('freight cost line not added: ' + cost.error);
+    }
+    var deal = order.dealId ? (state.deals || []).find(function (d) { return d && d.id === order.dealId; }) : null;
+    if (deal) {
+      if (!Array.isArray(deal.timeline)) deal.timeline = [];
+      deal.timeline.push({ id: makeId('tl'), type: 'shipment', text: 'Shipped ' + shp.packingListNo + ' via ' + carrier + (tracking ? ' ' + tracking : ''), at: at, source: source });
+    }
+    shipLog(state, at, by, ctx.actedFor, source, 'create', shp, null, null, shp.packingListNo,
+      'Shipment ' + shp.packingListNo + ' on ' + orderLabel(state, order) + ': ' + lines.map(function (x) { return (x.lineNo || x.lineId) + ' x ' + x.qty; }).join(', ') + ', ' + carrier + (tracking ? ' ' + tracking : ''),
+      evd ? 'gmail:' + evd.gmailMessageId : null);
+    return { shipment: shp, order: order, warnings: warnings };
+  }
+
+  // Void a shipment (never deleted). A reason is required. Gives the qty back to the PO lines, archives the freight line
+  // and keeps the number. The order step is not moved back (an admin can do that). Returns { shipment } or { error }.
+  function voidShipment(state, id, ctx) {
+    ctx = ctx || {};
+    ensureArrays(state);
+    var shp = (state.shipments || []).find(function (s) { return s && s.id === id; });
+    if (!shp) return { error: 'Shipment not found' };
+    if (shp.voided) return { shipment: shp, unchanged: true };
+    var reason = cleanShipText(ctx.reason, 200);
+    if (!reason) return { error: 'Say why (a void reason is required)' };
+    var at = ctx.at || nowIso(), by = ctx.by || 'user', source = ctx.source || 'manual';
+    shp.voided = true; shp.voidReason = reason; shp.voidedAt = at; shp.voidedBy = by; shp.updatedAt = at; shp.updatedBy = by;
+    var order = (state.orders || []).find(function (o) { return o && o.id === shp.orderId; });
+    if (order) {
+      var ls = orderLines(order);
+      (shp.lines || []).forEach(function (x) { var c = ls[x.lineId]; if (c) c.qtyShipped = Math.max(0, (Number(c.qtyShipped) || 0) - x.qty); });
+      var t = orderTotals(order, orderPo(state, order));
+      order.partial = Object.assign({}, order.partial, { shipped: t.anyShipped && !t.allShipped });
+      order.updatedAt = at;
+    }
+    if (shp.costEntryId) archiveCostEntry(state, shp.costEntryId, { by: by, actedFor: ctx.actedFor, source: source, at: at, reason: 'Shipment ' + shp.packingListNo + ' voided' });
+    shipLog(state, at, by, ctx.actedFor, source, 'void', shp, 'voided', false, true, 'Voided ' + shp.packingListNo + ': ' + reason);
+    return { shipment: shp };
+  }
+
+  // Bot event shipment.logged: payload { orderId | poNumber, lines, carrier, service, trackingNumber, labelCost, shipDate, status, source }.
+  function applyShipmentEvent(state, ev, deal, c, evd, payload) {
+    var order = null;
+    if (payload.orderId) order = (state.orders || []).find(function (o) { return o && o.id === payload.orderId; }) || null;
+    if (!order && payload.poNumber) {
+      var po = (state.customerPos || []).find(function (p) { return p && (!deal.customerId || p.customerId === deal.customerId) && normalizePoNumber(p.poNumber) === normalizePoNumber(payload.poNumber); });
+      order = po ? (state.orders || []).find(function (o) { return o && o.poId === po.id; }) || null : null;
+    }
+    if (!order && !payload.orderId && !payload.poNumber) {
+      var open = (state.orders || []).filter(function (o) { return o && !o.archived && o.dealId === deal.id && o.currentStep !== 'closed'; });
+      if (open.length === 1) order = open[0];
+      else if (open.length > 1) throw eventErr(409, 'shipment.logged: ' + open.length + ' open orders for this lead, send payload.orderId or payload.poNumber');
+    }
+    if (!order) throw eventErr(404, 'shipment.logged: no order found for this lead');
+    var res = addShipment(state, Object.assign({}, payload, { orderId: order.id, evidence: evd.kind === 'gmailMessageId' ? { gmailMessageId: evd.id } : null }),
+      { by: c.by, actedFor: c.actedFor, source: payload.source === 'pirateship-email' ? 'pirateship-email' : c.botId, at: c.at });
+    if (res.duplicate) throw eventErr(409, 'shipment.logged: already logged as ' + res.duplicate.packingListNo);
+    if (res.error) throw eventErr(400, 'shipment.logged: ' + res.error);
+    return res;
+  }
+
+  // Print data for the packing list: commercial only (no costs). Returns null for a missing shipment.
+  function packingListData(state, id) {
+    var shp = (state.shipments || []).find(function (s) { return s && s.id === id; });
+    if (!shp) return null;
+    var order = (state.orders || []).find(function (o) { return o && o.id === shp.orderId; }) || null;
+    var po = order ? orderPo(state, order) : null;
+    var cust = (state.customers || []).find(function (x) { return x && x.id === shp.customerId; }) || null;
+    var rows = (shp.lines || []).map(function (x) {
+      var pl = po && (po.lines || []).find(function (l) { return l.id === x.lineId; });
+      var sku = (state.skus || []).find(function (k) { return k && k.id === x.skuId; });
+      return { lineNo: x.lineNo || '', sku: sku ? (sku.code || '') : '', description: sku ? (sku.name || '') : '', qty: x.qty, ordered: pl ? num(pl.qty) : null };
+    });
+    return { packingListNo: shp.packingListNo, voided: !!shp.voided, voidReason: shp.voidReason || '', shipDate: shp.shipDate, customer: cust ? cust.name : '',
+      shipTo: cust ? cust.shipAddress || '' : '', poNumber: po ? po.poNumber : '', carrier: shp.carrier, service: shp.service, trackingNumber: shp.trackingNumber, lines: rows };
+  }
+
+  // ---------------------------------------------------------------------
+  // Pirate Ship labels as shipping costs (issue #178, ERP-10 Phase 2). state.shippingLabels lives in the workspace
+  // state like shipments. One record per label batch bought on Pirate Ship (or added by hand): what it cost, who it
+  // was for, and whether it was billed to the customer. Idempotent by batchId (adjustments by message id and index),
+  // so a replayed email changes nothing. Matching never guesses: one customer hit is auto, zero or many is needs-look.
+  // "Mark billed" is a flag only (no invoice, no billing entry). Nothing is deleted, labels are archived.
+  // ---------------------------------------------------------------------
+  var PIRATESHIP_ACTOR = 'pirateship-email';
+  var LABEL_BILL_DAYS = 14;
+
+  var TZ_OFFSET_MIN = { UTC: 0, GMT: 0, CET: 60, CEST: 120, PST: -480, PDT: -420, MST: -420, MDT: -360, CST: -360, CDT: -300, EST: -300, EDT: -240 };
+
+  // "Thursday, 11/12/26 6:56 AM CET" -> ISO time, or '' when it cannot be read.
+  function pirateShipWhen(s) {
+    var m = /(\d{1,2})\/(\d{1,2})\/(\d{2,4})\s+(\d{1,2}):(\d{2})\s*([AP]M)?\s*([A-Z]{2,4})?/i.exec(String(s || ''));
+    if (!m) return '';
+    var mo = +m[1], d = +m[2], y = +m[3], h = +m[4], mi = +m[5];
+    if (y < 100) y += 2000;
+    if (m[6]) { var pm = /p/i.test(m[6]); if (h === 12) h = pm ? 12 : 0; else if (pm) h += 12; }
+    var tz = m[7] ? m[7].toUpperCase() : '';
+    if (!Object.prototype.hasOwnProperty.call(TZ_OFFSET_MIN, tz)) return '';
+    var ms = Date.UTC(y, mo - 1, d, h, mi) - TZ_OFFSET_MIN[tz] * 60000;
+    return isNaN(ms) ? '' : new Date(ms).toISOString();
+  }
+
+  function pirateShipText(msg) {
+    var body = String(msg.text || '');
+    if (!body && msg.html) body = String(msg.html).replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<(br|\/p|\/div|\/tr|\/td|\/li)\b[^>]*>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');
+    return body.replace(/\r/g, '').split('\n').map(function (l) { return l.replace(/[ \t ]+/g, ' ').trim(); }).filter(Boolean);
+  }
+
+  // Pirate Ship email parser (pure). msg: { from, subject, text, html, date, messageId }. Real receipts have no tracking
+  // number, carrier or service: they list one "Label" row per batch with date, description and cost.
+  // Returns { isPirateShip, type: 'receipt' | 'adjustment' | 'other', receiptNo, labels: [{ batchId, recipientName, labelCount, cost, shipDate }],
+  // adjustment: { amount, recipientName } | null, confidence: 'high' | 'low' | 'none', missing: [], messageId }.
+  // Low confidence means a person should look. Never opens a link: the batch id is read from the text of the URL only.
+  function parsePirateShipEmail(msg) {
+    msg = msg || {};
+    var from = String(msg.from || ''), subject = String(msg.subject || '');
+    var out = { isPirateShip: false, type: 'other', receiptNo: '', labels: [], adjustment: null, confidence: 'none', missing: [], messageId: String(msg.messageId || '') };
+    var fromDom = (/@([^>\s]+)/.exec(from) || [])[1] || '';
+    out.isPirateShip = /(^|\.)pirateship\.com$/i.test(fromDom) || /pirate\s*ship/i.test(from);
+    if (!out.isPirateShip) return out;
+    var lines = pirateShipText(msg);
+    var body = lines.join('\n');
+    var msgDay = msg.date && !isNaN(Date.parse(msg.date)) ? ptDay(new Date(Date.parse(msg.date)).toISOString()) : '';
+    var m;
+    if (/adjustment\s+notice/i.test(subject) || /shipping cost was different/i.test(subject)) {
+      out.type = 'adjustment';
+      var amt = null;
+      m = /(?:adjust\w*|difference|additional|extra|charged|charge)[^$\n]{0,80}\$\s*([\d,]+(?:\.\d{1,2})?)/i.exec(body) || /\$\s*([\d,]+\.\d{2})/.exec(body);
+      if (m) amt = Math.round(Number(m[1].replace(/,/g, '')) * 100) / 100;
+      var rec = /(?:recipient|ship(?:ped)?\s*to|label for)\s*:?\s*([^\n(]{2,80})/i.exec(body);
+      out.adjustment = { amount: amt, recipientName: rec ? rec[1].trim() : '', shipDate: msgDay };
+      if (amt == null) out.missing.push('amount');
+      if (!out.adjustment.recipientName) out.missing.push('recipientName');
+      out.confidence = amt != null && out.adjustment.recipientName ? 'high' : 'low';
+      return out;
+    }
+    if (!/^receipt\b/i.test(subject) && !/payment receipt/i.test(body)) return out;
+    out.type = 'receipt';
+    m = /Payment Receipt\s*#\s*(\d+)/i.exec(body);
+    out.receiptNo = m ? m[1] : '';
+    if (!out.receiptNo) out.missing.push('receiptNo');
+    var dateRe = /^(?:[A-Za-z]+day,?\s*)?\d{1,2}\/\d{1,2}\/\d{2,4}\s+\d{1,2}:\d{2}/;
+    var moneyRe = /^-?\$\s*[\d,]+(?:\.\d{2})?$/;
+    for (var i = 0; i < lines.length; i++) {
+      if (!dateRe.test(lines[i]) || !/^label$/i.test(lines[i + 1] || '')) continue;
+      var desc = [], cost = null, j = i + 2;
+      for (; j < lines.length && j < i + 8; j++) {
+        if (moneyRe.test(lines[j])) { cost = Math.abs(Number(lines[j].replace(/[^0-9.]/g, ''))); break; }
+        if (dateRe.test(lines[j])) break;
+        desc.push(lines[j]);
+      }
+      var d = desc.join(' ');
+      var lab = { batchId: '', recipientName: '', labelCount: 1, cost: cost == null || isNaN(cost) ? null : Math.round(cost * 100) / 100, shipDate: '' };
+      m = /batch\?id=(\d+)/i.exec(d);
+      if (m) lab.batchId = m[1];
+      m = /^(.*?)\s*:\s*(?:(\d+)\s+)?Labels?\s+Batch\b/i.exec(d);
+      if (m) { lab.recipientName = m[1].trim(); if (m[2]) lab.labelCount = +m[2]; }
+      var iso = pirateShipWhen(lines[i]);
+      lab.shipDate = iso ? ptDay(iso) : msgDay;
+      out.labels.push(lab);
+      i = j;
+    }
+    if (!out.labels.length) out.missing.push('labels');
+    out.labels.forEach(function (l, k) {
+      var tag = out.labels.length > 1 ? ' ' + (k + 1) : '';
+      if (!l.batchId) out.missing.push('batchId' + tag);
+      if (l.cost == null) out.missing.push('cost' + tag);
+      if (!l.recipientName) out.missing.push('recipientName' + tag);
+    });
+    out.confidence = out.labels.length && !out.missing.length ? 'high' : 'low';
+    return out;
+  }
+
+  function labelNameKey(s) { return String(s || '').toLowerCase().replace(/[‘’“”'"]/g, '').replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+
+  function liveLabels(state) { return (Array.isArray(state.shippingLabels) ? state.shippingLabels : []).filter(function (l) { return l && !l.archived; }); }
+
+  // Which customer, order and deal a label belongs to. Pure. Contacts (full name) first, then customers (name, company).
+  // Exactly one customer hit is auto; zero or several is needs-look. Never guesses. Returns { match, customerId, dealId, orderId, candidates }.
+  function matchShippingLabel(state, label) {
+    var key = labelNameKey(label && label.recipientName);
+    var none = { match: 'needs-look', customerId: '', dealId: '', orderId: '', candidates: [] };
+    if (!key) return none;
+    var ids = [];
+    function add(id) { if (id && ids.indexOf(id) === -1) ids.push(id); }
+    var custLive = {};
+    (state.customers || []).forEach(function (c) { if (c && c.id && !c.archived) custLive[c.id] = c; });
+    var hitContact = false;
+    (state.contacts || []).forEach(function (k) {
+      if (!k || labelNameKey(k.name) !== key || !custLive[k.customerId]) return;
+      hitContact = true; add(k.customerId);
+    });
+    if (!hitContact) {
+      Object.keys(custLive).forEach(function (id) {
+        var c = custLive[id];
+        if (labelNameKey(c.name) === key || labelNameKey(c.company) === key) add(id);
+      });
+    }
+    if (ids.length !== 1) return { match: 'needs-look', customerId: '', dealId: '', orderId: '', candidates: ids };
+    var out = { match: 'auto', customerId: ids[0], dealId: '', orderId: '', candidates: ids };
+    var orders = (state.orders || []).filter(function (o) { return o && !o.archived && o.customerId === ids[0] && o.currentStep !== 'closed'; });
+    if (orders.length === 1) { out.orderId = orders[0].id; out.dealId = orders[0].dealId || ''; return out; }
+    if (!orders.length) {
+      var won = (state.deals || []).filter(function (d) { return d && d.customerId === ids[0] && d.kind !== 'project' && !d.archived && d.status === 'won'; });
+      if (won.length === 1) out.dealId = won[0].id;
+    }
+    return out;
+  }
+
+  function labelLog(state, at, by, source, action, l, field, oldV, newV, detail) {
+    state.changeLog.push({ id: makeId('chg'), at: at, who: by, by: by, actedFor: null, source: source, action: action, entityType: 'shippingLabel', entityId: l.id,
+      field: field || null, oldValue: oldV === undefined ? null : oldV, newValue: newV === undefined ? null : newV, detail: detail });
+    if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+  }
+
+  function newShippingLabel(state, f, ctx) {
+    var l = {
+      id: makeId('lbl'), source: ctx.source, gmailMessageId: f.gmailMessageId || '', receiptNo: f.receiptNo || '', batchId: f.batchId || '', shipDate: f.shipDate || '',
+      recipientName: cleanShipText(f.recipientName, 120), labelCount: Math.max(1, Math.round(Number(f.labelCount) || 1)), cost: Math.round(Number(f.cost) * 100) / 100,
+      kind: f.kind === 'adjustment' ? 'adjustment' : 'label', customerId: f.customerId || '', dealId: f.dealId || '', orderId: f.orderId || '', shipmentId: '',
+      match: f.match || 'needs-look', billed: false, billedRef: '', archived: false, createdAt: ctx.at, createdBy: ctx.by
+    };
+    state.shippingLabels.push(l);
+    return l;
+  }
+
+  // Apply one parsed Pirate Ship email (mutates state). ctx: { at, by, gmailMessageId }. Idempotent: a label batch already in
+  // shippingLabels (archived ones too) is skipped, an adjustment is keyed by message id and index. Low confidence receipts
+  // only add the rows that have a batch id and a cost; the rest is counted in `skipped`.
+  // Returns { added: [label], duplicates, skipped, needsLook }.
+  function applyPirateShipEmail(state, parsed, ctx) {
+    ctx = ctx || {};
+    ensureArrays(state);
+    if (!Array.isArray(state.shippingLabels)) state.shippingLabels = [];
+    var at = ctx.at || nowIso(), by = ctx.by || PIRATESHIP_ACTOR, msgId = String(ctx.gmailMessageId || parsed.messageId || '');
+    var out = { added: [], duplicates: 0, skipped: 0, needsLook: 0 };
+    if (!parsed || !parsed.isPirateShip) return out;
+    function put(f) {
+      var mt = matchShippingLabel(state, f);
+      var l = newShippingLabel(state, Object.assign({}, f, { customerId: mt.customerId, dealId: mt.dealId, orderId: mt.orderId, match: mt.match, gmailMessageId: msgId, receiptNo: parsed.receiptNo }), { source: 'pirateship-email', at: at, by: by });
+      out.added.push(l);
+      if (l.match === 'needs-look') out.needsLook += 1;
+      labelLog(state, at, by, 'pirateship-email', 'create', l, null, null, l.cost, (l.kind === 'adjustment' ? 'Carrier adjustment ' : 'Label ') + '$' + l.cost.toFixed(2) + ' for ' + (l.recipientName || '(no name)') +
+        (l.match === 'auto' ? ', matched to the customer' : ', needs a look'));
+    }
+    if (parsed.type === 'receipt') {
+      parsed.labels.forEach(function (lb) {
+        if (!lb.batchId || lb.cost == null || !(lb.cost >= 0)) { out.skipped += 1; return; }
+        if (state.shippingLabels.some(function (x) { return x && x.kind === 'label' && x.batchId === lb.batchId; })) { out.duplicates += 1; return; }
+        put({ kind: 'label', batchId: lb.batchId, shipDate: lb.shipDate, recipientName: lb.recipientName, labelCount: lb.labelCount, cost: lb.cost });
+      });
+    } else if (parsed.type === 'adjustment' && parsed.adjustment) {
+      var a = parsed.adjustment;
+      if (a.amount == null || !(a.amount > 0) || !msgId) { out.skipped += 1; return out; }
+      if (state.shippingLabels.some(function (x) { return x && x.kind === 'adjustment' && x.gmailMessageId === msgId; })) { out.duplicates += 1; return out; }
+      put({ kind: 'adjustment', shipDate: a.shipDate, recipientName: a.recipientName, labelCount: 1, cost: a.amount });
+    }
+    return out;
+  }
+
+  function findShippingLabel(state, id) { return (state.shippingLabels || []).find(function (l) { return l && l.id === id; }) || null; }
+
+  // Add a label cost by hand (bought elsewhere). input: { recipientName, cost, shipDate, customerId, dealId, orderId, labelCount, kind }.
+  function addManualShippingLabel(state, input, ctx) {
+    ctx = ctx || {}; input = input || {};
+    ensureArrays(state);
+    if (!Array.isArray(state.shippingLabels)) state.shippingLabels = [];
+    var cost = num(input.cost);
+    if (cost == null || !(cost > 0)) return { error: 'Enter the label cost.' };
+    var cust = input.customerId ? (state.customers || []).find(function (c) { return c && c.id === input.customerId && !c.archived; }) : null;
+    if (input.customerId && !cust) return { error: 'Customer not found.' };
+    var at = ctx.at || nowIso(), by = ctx.by || 'user';
+    var l = newShippingLabel(state, { kind: input.kind, shipDate: String(input.shipDate || '').trim() || ptDay(at), recipientName: input.recipientName || (cust ? cust.name : ''), labelCount: input.labelCount, cost: cost,
+      customerId: cust ? cust.id : '', dealId: input.dealId || '', orderId: input.orderId || '', match: cust ? 'manual' : 'needs-look' }, { source: 'manual', at: at, by: by });
+    labelLog(state, at, by, ctx.source || 'manual', 'create', l, null, null, l.cost, 'Added label cost $' + l.cost.toFixed(2) + (cust ? ' for ' + cust.name : ' (no customer yet)'));
+    return { label: l };
+  }
+
+  // Mark a label billed (a flag only; billedRef is free text such as the Bank invoice number). billed false undoes it.
+  function markShippingLabelBilled(state, id, ctx) {
+    ctx = ctx || {};
+    var l = findShippingLabel(state, id);
+    if (!l) return { error: 'Label not found.' };
+    var billed = ctx.billed !== false, at = ctx.at || nowIso(), by = ctx.by || 'user';
+    var ref = cleanShipText(ctx.billedRef, 80);
+    var was = l.billed ? (l.billedRef || 'billed') : 'unbilled';
+    l.billed = billed; l.billedRef = billed ? ref : ''; l.billedAt = billed ? at : ''; l.updatedAt = at; l.updatedBy = by;
+    labelLog(state, at, by, ctx.source || 'manual', 'update', l, 'billed', was, billed ? (ref || 'billed') : 'unbilled', (billed ? 'Marked billed' + (ref ? ' (' + ref + ')' : '') : 'Marked not billed') + ': $' + l.cost.toFixed(2) + ' for ' + (l.recipientName || 'label'));
+    return { label: l };
+  }
+
+  // Assign a label to a customer (and optionally an order). The order must belong to the customer.
+  function assignShippingLabel(state, id, input, ctx) {
+    ctx = ctx || {}; input = input || {};
+    var l = findShippingLabel(state, id);
+    if (!l) return { error: 'Label not found.' };
+    var cust = (state.customers || []).find(function (c) { return c && c.id === input.customerId && !c.archived; });
+    if (!cust) return { error: 'Pick a customer.' };
+    var ord = input.orderId ? (state.orders || []).find(function (o) { return o && o.id === input.orderId && !o.archived; }) : null;
+    if (input.orderId && (!ord || ord.customerId !== cust.id)) return { error: 'That order is not this customer\'s.' };
+    var at = ctx.at || nowIso(), by = ctx.by || 'user';
+    var old = l.customerId;
+    l.customerId = cust.id; l.orderId = ord ? ord.id : ''; l.dealId = ord ? ord.dealId || '' : (input.dealId || ''); l.match = 'manual'; l.updatedAt = at; l.updatedBy = by;
+    labelLog(state, at, by, ctx.source || 'manual', 'update', l, 'customerId', old || null, cust.id, 'Assigned $' + l.cost.toFixed(2) + ' label to ' + cust.name + (ord ? ' (order ' + orderLabel(state, ord) + ')' : ''));
+    return { label: l };
+  }
+
+  // Link a label to a logged shipment (Log shipment form). Same customer only; the label then reads as part of that shipment.
+  function attachLabelToShipment(state, labelId, shipmentId, ctx) {
+    ctx = ctx || {};
+    var l = findShippingLabel(state, labelId), s = (state.shipments || []).find(function (x) { return x && x.id === shipmentId; });
+    if (!l || !s) return { error: 'Label or shipment not found.' };
+    var at = ctx.at || nowIso(), by = ctx.by || 'user';
+    l.shipmentId = s.id;
+    if (!l.orderId && s.orderId) l.orderId = s.orderId;
+    if (!l.dealId && s.dealId) l.dealId = s.dealId;
+    l.updatedAt = at; l.updatedBy = by;
+    labelLog(state, at, by, ctx.source || 'manual', 'update', l, 'shipmentId', null, s.id, 'Attached label to ' + (s.packingListNo || s.id));
+    return { label: l };
+  }
+
+  function archiveShippingLabel(state, id, ctx) {
+    ctx = ctx || {};
+    var l = findShippingLabel(state, id);
+    if (!l) return { error: 'Label not found.' };
+    var at = ctx.at || nowIso(), by = ctx.by || 'user';
+    l.archived = true; l.updatedAt = at; l.updatedBy = by;
+    labelLog(state, at, by, ctx.source || 'manual', 'archive', l, 'archived', false, true, 'Archived label $' + l.cost.toFixed(2) + ' for ' + (l.recipientName || 'label'));
+    return { label: l };
+  }
+
+  // Labels that still need billing, grouped by customer: [{ customerId, name, total, labels: [...] }, ...] plus unassigned
+  // ones under customerId ''. o: { dealId, orderId } narrows to one job.
+  function shippingToBill(state, o) {
+    o = o || {};
+    var groups = {};
+    liveLabels(state).forEach(function (l) {
+      if (l.billed) return;
+      if (o.dealId && l.dealId !== o.dealId) return;
+      if (o.orderId && l.orderId !== o.orderId) return;
+      var k = l.customerId || '';
+      if (!groups[k]) {
+        var c = k ? (state.customers || []).find(function (x) { return x && x.id === k; }) : null;
+        groups[k] = { customerId: k, name: c ? c.name : 'Needs a customer', total: 0, labels: [] };
+      }
+      groups[k].labels.push(l);
+      groups[k].total = Math.round((groups[k].total + (Number(l.cost) || 0)) * 100) / 100;
+    });
+    return Object.keys(groups).map(function (k) { return groups[k]; }).sort(function (a, b) {
+      return (a.customerId ? 1 : 0) - (b.customerId ? 1 : 0) || a.name.localeCompare(b.name);
+    });
+  }
+
+  function shippingToBillTotal(state, o) { return Math.round(shippingToBill(state, o).reduce(function (n, g) { return n + g.total; }, 0) * 100) / 100; }
+
+  // Labels of one deal (all, billed or not) for the job page, oldest first.
+  function shippingLabelsForDeal(state, dealId) {
+    var orderIds = (state.orders || []).filter(function (x) { return x && x.dealId === dealId; }).map(function (x) { return x.id; });
+    return liveLabels(state).filter(function (l) { return l.dealId === dealId || (l.orderId && orderIds.indexOf(l.orderId) !== -1); })
+      .sort(function (a, b) { return String(a.shipDate).localeCompare(String(b.shipDate)) || String(a.createdAt).localeCompare(String(b.createdAt)); });
+  }
+
+  // Unattached labels for a customer (Log shipment form picker).
+  function unattachedLabelsForCustomer(state, customerId) {
+    return liveLabels(state).filter(function (l) { return l.kind === 'label' && !l.shipmentId && l.customerId === customerId; });
+  }
+
+  // Labels unbilled for more than LABEL_BILL_DAYS (reconcile rule shipping_unbilled_old).
+  function oldUnbilledLabels(state, nowMs) {
+    return liveLabels(state).filter(function (l) {
+      if (l.billed) return false;
+      var t = Date.parse(String(l.shipDate || '').slice(0, 10) + 'T12:00:00Z');
+      if (isNaN(t)) t = Date.parse(l.createdAt);
+      return !isNaN(t) && nowMs - t > LABEL_BILL_DAYS * 86400000;
+    });
+  }
+
   return {
+    SHIPMENT_STATUSES: SHIPMENT_STATUSES, SHIPMENT_STATUS_LABEL: SHIPMENT_STATUS_LABEL, SHIPMENT_SOURCES: SHIPMENT_SOURCES,
+    mintPackingNo: mintPackingNo, addShipment: addShipment, voidShipment: voidShipment, shipmentsForOrder: shipmentsForOrder, shipmentLinesLeft: shipmentLinesLeft,
+    packingListData: packingListData, parsePirateShipEmail: parsePirateShipEmail, applyShipmentEvent: applyShipmentEvent,
+    PIRATESHIP_ACTOR: PIRATESHIP_ACTOR, LABEL_BILL_DAYS: LABEL_BILL_DAYS, matchShippingLabel: matchShippingLabel, applyPirateShipEmail: applyPirateShipEmail,
+    addManualShippingLabel: addManualShippingLabel, markShippingLabelBilled: markShippingLabelBilled, assignShippingLabel: assignShippingLabel,
+    attachLabelToShipment: attachLabelToShipment, archiveShippingLabel: archiveShippingLabel, shippingToBill: shippingToBill, shippingToBillTotal: shippingToBillTotal,
+    shippingLabelsForDeal: shippingLabelsForDeal, unattachedLabelsForCustomer: unattachedLabelsForCustomer, oldUnbilledLabels: oldUnbilledLabels,
+    MACHINE_TYPES: MACHINE_TYPES, MACHINE_TYPE_LABEL: MACHINE_TYPE_LABEL, MACHINE_STATUSES: MACHINE_STATUSES, MACHINE_STATUS_LABEL: MACHINE_STATUS_LABEL,
+    SLOT_STATUSES: SLOT_STATUSES, SLOT_STATUS_LABEL: SLOT_STATUS_LABEL, SLOT_STEPS: SLOT_STEPS, SLOT_NEXT: SLOT_NEXT, SLOT_SOURCE: SLOT_SOURCE,
+    SHIFT_HOURS_DEFAULT: SHIFT_HOURS_DEFAULT, WEEKDAY_KEYS: WEEKDAY_KEYS, SLOT_FLOOR_EDIT_FIELDS: SLOT_FLOOR_EDIT_FIELDS,
+    MACHINE_COPY_FIELDS: MACHINE_COPY_FIELDS, SLOT_COPY_FIELDS: SLOT_COPY_FIELDS,
+    ensureScheduleArrays: ensureScheduleArrays, newMachine: newMachine, updateMachine: updateMachine, archiveMachine: archiveMachine,
+    checkSlotConflict: checkSlotConflict, scheduleSlot: scheduleSlot, updateSlot: updateSlot, cancelSlot: cancelSlot, setSlotStatus: setSlotStatus,
+    generateSlotTasks: generateSlotTasks, reconcileSlotOrders: reconcileSlotOrders, mergeSlotEdits: mergeSlotEdits,
+    weekCapacity: weekCapacity, scheduleWeek: scheduleWeek, deriveScheduleView: deriveScheduleView, findMachine: findMachine, findSlot: findSlot,
+    ptTimeToIso: ptTimeToIso, ptStamp: ptStamp, ptClock: ptClock, slotLiveTasks: slotLiveTasks,
+    COST_CATEGORIES: COST_CATEGORIES,
+    COST_UNITS: COST_UNITS,
+    COST_NET_TARGET: COST_NET_TARGET,
+    costSettings: costSettings,
+    ensureCostSettings: ensureCostSettings,
+    cleanCostEntry: cleanCostEntry,
+    addCostEntry: addCostEntry,
+    archiveCostEntry: archiveCostEntry,
+    computeJobMargin: computeJobMargin,
+    computeMarginRollup: computeMarginRollup,
+    computeMarginPeriods: computeMarginPeriods,
+    ptDay: ptDay,
+    TEAM_ROLES: TEAM_ROLES,
+    TEAM_ROLE_LABEL: TEAM_ROLE_LABEL,
+    TEAM_ROLE_NOTE: TEAM_ROLE_NOTE,
+    DEFAULT_NEW_TEAM_ROLE: DEFAULT_NEW_TEAM_ROLE,
+    PRODUCTION_ENTRY_KINDS: PRODUCTION_ENTRY_KINDS,
+    PRODUCTION_COPY_FIELDS: PRODUCTION_COPY_FIELDS,
+    PRODUCTION_FLOOR_EDIT_FIELDS: PRODUCTION_FLOOR_EDIT_FIELDS,
+    teamRoleOf: teamRoleOf,
+    isFloorRole: isFloorRole,
+    roleCan: roleCan,
+    teamUserFields: teamUserFields,
+    productionCopyOf: productionCopyOf,
+    productionJobsOf: productionJobsOf,
+    deriveProductionView: deriveProductionView,
+    productionMirrorDiff: productionMirrorDiff,
+    mergeProductionEdits: mergeProductionEdits,
+    floorState: floorState,
+    PRODUCTION_TYPES: PRODUCTION_TYPES,
+    PRODUCTION_TYPE_LABEL: PRODUCTION_TYPE_LABEL,
+    PRODUCTION_STATUSES: PRODUCTION_STATUSES,
+    PRODUCTION_STATUS_LABEL: PRODUCTION_STATUS_LABEL,
+    PRODUCTION_DEFAULT_ASSIGNEE: PRODUCTION_DEFAULT_ASSIGNEE,
+    isProductionTask: isProductionTask,
+    newProductionTask: newProductionTask,
+    setProductionStatus: setProductionStatus,
+    moveProductionTask: moveProductionTask,
+    productionTaskFlags: productionTaskFlags,
+    productionTodayView: productionTodayView,
+    productionWeekStart: productionWeekStart,
+    productionWeek: productionWeek,
+    CHAT_CONTEXT_MAX: CHAT_CONTEXT_MAX,
+    CHAT_FUNNEL_ROOM: CHAT_FUNNEL_ROOM,
+    CHAT_TEXT_MAX: CHAT_TEXT_MAX,
+    CHAT_BOTS: CHAT_BOTS,
+    CHAT_DEFAULT_BOT: CHAT_DEFAULT_BOT,
+    chatRoomInfo: chatRoomInfo,
+    chatPostAllowed: chatPostAllowed,
+    buildDealChatContext: buildDealChatContext,
+    buildFunnelChatContext: buildFunnelChatContext,
+    chatSortMessages: chatSortMessages,
+    chatMergeMessages: chatMergeMessages,
+    chatIsWaiting: chatIsWaiting,
+    chatUnread: chatUnread,
+    addChatTimelinePointer: addChatTimelinePointer,
     salesKpis: salesKpis,
     WON_AWAITING_STAGE: WON_AWAITING_STAGE,
     WON_AWAITING_LABEL: WON_AWAITING_LABEL,
@@ -7445,6 +11048,44 @@
     billingOpenAmount: billingOpenAmount,
     applyMarkPaid: applyMarkPaid,
     applyMoveSku: applyMoveSku,
+    EVENT_RULES: EVENT_RULES,
+    EVENT_TYPES: EVENT_TYPES,
+    eventEvidence: eventEvidence,
+    findEventDeal: findEventDeal,
+    applyEvent: applyEvent,
+    eventBotRows: eventBotRows,
+    pacificDay: pacificDay,
+    RECONCILE_ACTOR: RECONCILE_ACTOR,
+    reconcileFindings: reconcileFindings,
+    reconcileEventBody: reconcileEventBody,
+    reconcileDigestText: reconcileDigestText,
+    runReconcile: runReconcile,
+    BANK_ACTOR: BANK_ACTOR,
+    planBankSync: planBankSync,
+    applyBankSync: applyBankSync,
+    runBankSync: runBankSync,
+    bankCategory: bankCategory,
+    driftTasks: driftTasks,
+    resolveDriftTask: resolveDriftTask,
+    ORDER_STEPS: ORDER_STEPS,
+    ORDER_STEP_LABEL: ORDER_STEP_LABEL,
+    ORDER_SLA_DEFAULT: ORDER_SLA_DEFAULT,
+    orderSlaDays: orderSlaDays,
+    newOrder: newOrder,
+    advanceOrder: advanceOrder,
+    adminMoveOrder: adminMoveOrder,
+    ensureOrderForPo: ensureOrderForPo,
+    ensureOrderForInvoice: ensureOrderForInvoice,
+    RECONCILE_AUTOFIX_CAP: RECONCILE_AUTOFIX_CAP,
+    orderTotals: orderTotals,
+    orderPo: orderPo,
+    orderLabel: orderLabel,
+    orderStuckItems: orderStuckItems,
+    sweepOrderInvoiceTasks: sweepOrderInvoiceTasks,
+    backfillOrders: backfillOrders,
+    skuMovePrepare: skuMovePrepare,
+    skuMoveRevert: skuMoveRevert,
+    skuMoveCommit: skuMoveCommit,
     SPLIT_COLLECTIONS: SPLIT_COLLECTIONS,
     SPLIT_DOC_LIMIT: SPLIT_DOC_LIMIT,
     isSplitStorage: isSplitStorage,
@@ -7484,6 +11125,13 @@
     SKU_BOARD_ID: SKU_BOARD_ID,
     PRODUCTION_BOARD_ID: PRODUCTION_BOARD_ID,
     SKU_VALUE_KEYS: SKU_VALUE_KEYS,
+    NEXT_PHASE_RULES: NEXT_PHASE_RULES,
+    suggestNextPhase: suggestNextPhase,
+    openNextPhases: openNextPhases,
+    nextPhaseTotals: nextPhaseTotals,
+    upsertNextPhase: upsertNextPhase,
+    realizeNextPhase: realizeNextPhase,
+    nextPhaseRealizeCandidates: nextPhaseRealizeCandidates,
     PREPRO_VALUE_KEYS: PREPRO_VALUE_KEYS,
     toolingValue: toolingValue,
     QUOTE_FIELD_LABELS: QUOTE_FIELD_LABELS,
@@ -7583,6 +11231,15 @@
     matchPoSku: matchPoSku,
     upsertCustomerPo: upsertCustomerPo,
     applyPoUpserts: applyPoUpserts,
+    GMAIL_PO_SOURCE: GMAIL_PO_SOURCE,
+    GMAIL_PO_ACTOR: GMAIL_PO_ACTOR,
+    gmailPoNumbers: gmailPoNumbers,
+    gmailPoLines: gmailPoLines,
+    isPoAttachment: isPoAttachment,
+    classifyGmailEmail: classifyGmailEmail,
+    gmailEventOf: gmailEventOf,
+    detectGmailPo: detectGmailPo,
+    applyGmailPo: applyGmailPo,
     applyPoProposal: applyPoProposal,
     poSummaryLines: poSummaryLines,
     normalizeLeadSource: normalizeLeadSource,

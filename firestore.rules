@@ -1,78 +1,273 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Only a verified email claim counts (Google sign-in is verified; other providers may not be).
     function signedIn() {
-      return request.auth != null && request.auth.token.email != null;
+      return request.auth != null && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
     }
     // Expand this list when Owner adds teammates. Keep in sync with window.MATRIX_ALLOWLIST in firebase-config.js
     function allowedEmail() {
       return request.auth.token.email.lower() in [
         'you@example.com',
-        'teammate@example.com'
+        'bot@example.com'
       ];
     }
+    // Invited people: users/{emailLower} created by an admin (Access admin > Invite user) with
+    // status 'invited'; their first sign-in claims it (uid = their Auth uid, status 'active').
+    // After that only the Auth account that claimed it gets in: a recreated account with the same
+    // email is refused until an admin resets the doc to status 'invited' with an empty uid.
+    // Any other status (or no doc) = no entry. Invites do not expire; admins cancel unused ones.
+    function invitedEmail() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower()))
+        && (get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('status', '') == 'invited'
+          || (get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('status', '') == 'active'
+            && get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('uid', '') == request.auth.uid));
+    }
     function isAllowed() {
-      return signedIn() && allowedEmail();
+      return signedIn() && (allowedEmail() || invitedEmail());
+    }
+
+    // Phase 2: profiles are users/{emailLower}. Admin = roles contains 'admin'.
+    // The first admin is set once in the Firebase console (the console is not bound by these rules).
+    function myKey() {
+      return request.auth.token.email.lower();
+    }
+    function myUserPath() {
+      return /databases/$(database)/documents/users/$(myKey());
+    }
+    // Team roles (issue #156, ERP-11): users/{email}.role is admin | staff | production | viewer.
+    // A missing or unknown role keeps today's behavior ('legacy' = full CRM access), so nothing breaks on
+    // deploy. The two fixed allowlist emails (Owner, HelperBot) are never narrowed by a profile.
+    // Deactivated people have status 'inactive' (invitedEmail then fails) and active == false.
+    function myUser() {
+      return get(myUserPath()).data;
+    }
+    function teamRole() {
+      return !exists(myUserPath()) ? 'legacy'
+        : (myUser().get('active', true) == false ? 'none'
+          : (myUser().get('role', '') in ['admin', 'staff', 'production', 'viewer'] ? myUser().get('role', '') : 'legacy'));
+    }
+    function isAdmin() {
+      return isAllowed() && exists(myUserPath()) && myUser().get('active', true) != false
+        && (teamRole() == 'admin' || (teamRole() == 'legacy' && 'admin' in myUser().get('roles', [])));
+    }
+    // CRM data (workspace/main, split records, customers, deals, ...): admin, staff and legacy only.
+    // production and viewer never read or write it; they use productionTasks / productionJobs.
+    function crmAccess() {
+      return isAllowed() && (allowedEmail() || teamRole() in ['admin', 'staff', 'legacy']);
+    }
+    // Production data: everyone active except a deactivated account.
+    function productionRead() {
+      return isAllowed() && (allowedEmail() || teamRole() in ['admin', 'staff', 'production', 'viewer', 'legacy']);
+    }
+    function productionWrite() {
+      return isAllowed() && (allowedEmail() || teamRole() in ['admin', 'staff', 'production', 'legacy']);
     }
 
     // Full CRM state blob (fast path for current localStorage-shaped app)
     match /workspace/{docId} {
-      allow read, write: if isAllowed();
+      allow read, write: if crmAccess();
     }
 
     // Split storage (issue #103): with settings.storage = 'split' each record is its own document,
-    // workspace/main/{collection}/{id}. Same access as workspace/main. Change log entries are never
-    // deleted except by Owner (the split tool removes leftovers of an earlier copy).
+    // workspace/main/{collection}/{id} (deals, customers, changeLog, ...). Same access as workspace/main.
+    // The document id is the record id. Change log entries are never deleted except by an admin
+    // (the split tool removes leftovers of an earlier copy).
     match /workspace/{ws}/{col}/{id} {
-      allow read: if isAllowed();
-      allow create, update: if isAllowed() && request.resource.data.id == id;
-      allow delete: if isAllowed() && (col != 'changeLog' || request.auth.token.email.lower() == 'you@example.com');
+      allow read: if crmAccess();
+      // emailThreads (issue #137) is the Gmail thread index: written only by the gmailSync Function, read by signed-in allowlisted users.
+      allow create, update: if crmAccess() && col != 'emailThreads' && request.resource.data.id == id;
+      allow delete: if crmAccess() && col != 'emailThreads' && (col != 'changeLog' || isAdmin());
     }
 
-    // Time machine copies of workspace/main (split tool archive, chunked). Owner only; never edited or deleted.
+    // Time machine copies of workspace/main: written by the write API (server) and by the split tool
+    // (an admin, before the copy). Copies over 800 KB are stored in chunks. Nobody edits or deletes them.
     match /workspaceSnapshots/{id} {
-      allow read, create: if isAllowed() && request.auth.token.email.lower() == 'you@example.com';
+      allow read, create: if isAdmin();
       allow update, delete: if false;
       match /chunks/{n} {
-        allow read, create: if isAllowed() && request.auth.token.email.lower() == 'you@example.com';
+        allow read, create: if isAdmin();
         allow update, delete: if false;
       }
     }
 
     // Future split collections (optional; same ACL)
     match /customers/{id} {
-      allow read, write: if isAllowed();
+      allow read, write: if crmAccess();
     }
     match /deals/{id} {
-      allow read, write: if isAllowed();
+      allow read, write: if crmAccess();
     }
     match /projects/{id} {
-      allow read, write: if isAllowed();
+      allow read, write: if crmAccess();
     }
     match /meta/{id} {
-      allow read, write: if isAllowed();
+      allow read, write: if crmAccess();
     }
 
-    // Phase 1: profiles / bot access — allowlisted RW.
-    // Phase 3 will tighten to roles + section grants (see CLAUDE_MATRIX_WRITE_PATH_BRIEF.md).
+    // Profiles. Anyone allowlisted or invited may read (the app checks whether an admin exists).
+    // A person may create only their own profile as a plain member, and may later edit only
+    // profile fields. roles, sectionGrants, email and invite fields change only by an admin.
+    // An invited person may claim their invite once: set an empty uid to their own, and
+    // status from 'invited' to 'active'. Admins create invites (any roles and grants).
+    function changed(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny(keys);
+    }
     match /users/{id} {
-      allow read, write: if isAllowed();
+      // production and viewer read only their own profile (the team list is for admin and staff).
+      allow read: if crmAccess() || (isAllowed() && id == myKey());
+      // Admins create invites only: keyed by the lowercase email, status 'invited', no uid yet.
+      allow create: if (isAdmin()
+            && request.resource.data.email == id
+            && request.resource.data.status == 'invited'
+            && request.resource.data.uid == '')
+        || (isAllowed() && id == myKey()
+            && request.resource.data.email == myKey()
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.roles == ['member']
+            && request.resource.data.sectionGrants.size() == 0);
+      allow update: if isAdmin()
+        || (isAllowed() && id == myKey()
+            && !changed(['roles', 'role', 'active', 'sectionGrants', 'email', 'invitedBy', 'invitedAt'])
+            && (!changed(['uid']) || (resource.data.get('uid', '') == '' && request.resource.data.uid == request.auth.uid))
+            && (!changed(['status']) || (resource.data.get('status', '') == 'invited' && request.resource.data.status == 'active')));
+      allow delete: if isAdmin();
     }
+
+    // Bot access requests. A person creates only their own pending request; only admins decide.
     match /botAccessRequests/{id} {
-      allow read, write: if isAllowed();
-    }
-    match /botGrants/{id} {
-      allow read, write: if isAllowed();
-    }
-    // Bot keys (#63): only the SHA-256 is stored. Owner (admin) lists, creates and revokes from
-    // Access admin; patchDeals reads it with the Admin SDK. Never deleted; revoke sets status.
-    match /botKeys/{id} {
-      allow read, create, update: if isAllowed() && request.auth.token.email.lower() == 'you@example.com';
+      allow create: if crmAccess()
+        && request.resource.data.requesterUid == request.auth.uid
+        && request.resource.data.requesterEmail == myKey()
+        && request.resource.data.status == 'pending';
+      allow read: if isAdmin() || (isAllowed() && resource.data.requesterEmail == myKey());
+      allow update: if isAdmin();
       allow delete: if false;
     }
-    // Backup status docs (#111): written by nightlyBackup. Owner reads and writes them in Admin > Backups.
+
+    // Bot grants. Readable by allowlisted accounts (bots and tools read their own grant);
+    // only admins create, edit or revoke.
+    match /botGrants/{id} {
+      allow read: if crmAccess();
+      allow write: if isAdmin();
+    }
+
+    // Bot keys (issue #63) for the write API. botKeys/{keyId} holds only the SHA-256 of the key.
+    // Only admins read (the Access admin list), create or revoke. Bots never read it from a client:
+    // patchDeals reads it with the Admin SDK. Keys are never deleted; revoke sets status.
+    match /botKeys/{id} {
+      allow read, create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // Task completion log (issue #5), moved out of workspace/main. Append-only: members create
+    // their own entries (completedBy = their email); admins may also copy existing entries for
+    // anyone (one-time move). Doc id = entry id. Nobody edits or deletes entries.
+    match /completionLog/{id} {
+      allow read: if crmAccess();
+      allow create: if crmAccess()
+        && request.resource.data.id == id
+        && (request.resource.data.completedBy.lower() == myKey() || isAdmin());
+      allow update, delete: if false;
+    }
+
+    // Append-only audit of access decisions. Admins write decisions; a requester writes
+    // only the 'request' entry for their own request. Nobody edits or deletes entries.
+    match /accessAudit/{id} {
+      allow create: if isAllowed()
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.actorEmail == myKey()
+        && (isAdmin() || request.resource.data.action == 'request');
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // Production copy (issue #156, ERP-11). Derived from state.tasks and customer PO lines by admin and staff
+    // sessions (copy, never move); it holds no deal values, quotes, billing, costing or contacts. production
+    // and viewer read it; production, staff and admin write tasks. Viewers never write. Floor sessions may
+    // only change the task fields below, keep the id, and stamp updatedBy with their own email.
+    // Jobs are ship-to summaries written only by admin and staff. Nothing here is deleted.
+    function floorTaskEdit() {
+      return request.resource.data.id == resource.data.id
+        && request.resource.data.updatedBy.lower() == myKey()
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(
+          ['id', 'kind', 'title', 'jobRef', 'type', 'assignee', 'priority', 'qty', 'part', 'customer', 'createdAt', 'source', 'dealId', 'entityId', 'entityType', 'values', 'amount', 'price']);
+    }
+    match /productionTasks/{id} {
+      allow read: if productionRead();
+      allow create: if crmAccess() && request.resource.data.id == id;
+      allow update: if crmAccess() ? request.resource.data.id == id : (teamRole() == 'production' && floorTaskEdit());
+      allow delete: if false;
+    }
+    match /productionJobs/{id} {
+      allow read: if productionRead();
+      allow create, update: if crmAccess() && request.resource.data.id == id;
+      allow delete: if false;
+    }
+    // Production scheduling (issue #151, ERP-6). machines/{id} and machineSlots/{id} are a derived copy of
+    // state.machines and state.machineSlots (no orders, deals, notes or money), mirrored by admin and staff
+    // sessions like productionTasks; the app only lets admins create, move or cancel slots. production and viewer
+    // read them. A production session may only change a slot's status (planned, running, done) and its actual times,
+    // never a cancelled slot, and stamps updatedBy with its own email. Viewers never write. Nothing is deleted.
+    function floorSlotEdit() {
+      return request.resource.data.id == resource.data.id
+        && resource.data.status != 'cancelled'
+        && request.resource.data.status in ['planned', 'running', 'done']
+        && request.resource.data.updatedBy.lower() == myKey()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'actualStart', 'actualEnd', 'updatedAt', 'updatedBy']);
+    }
+    match /machines/{id} {
+      allow read: if productionRead();
+      allow create, update: if crmAccess() && request.resource.data.id == id;
+      allow delete: if false;
+    }
+    match /machineSlots/{id} {
+      allow read: if productionRead();
+      allow create: if crmAccess() && request.resource.data.id == id;
+      allow update: if crmAccess() ? request.resource.data.id == id : (teamRole() == 'production' && floorSlotEdit());
+      allow delete: if false;
+    }
+    // Floor change log: append-only, one entry per floor edit (who, what, when). Admins and staff read it.
+    match /productionLog/{id} {
+      allow read: if crmAccess();
+      allow create: if productionWrite() && request.resource.data.id == id && request.resource.data.by.lower() == myKey();
+      allow update, delete: if false;
+    }
+    // Floor records (reserved): inventory moves, inspections, shipments and labor entries. Append-only;
+    // the app does not write these yet. kind must be one of the four. Admins and staff read all; others read their own.
+    match /productionEntries/{id} {
+      allow read: if crmAccess() || (productionRead() && resource.data.by.lower() == myKey());
+      allow create: if productionWrite() && request.resource.data.id == id
+        && request.resource.data.kind in ['inventory_move', 'inspection', 'shipment', 'labor']
+        && request.resource.data.by.lower() == myKey();
+      allow update, delete: if false;
+    }
+
+    // SalesBot chat (issue #138). chatRooms/{roomId} (deal:{dealId} or sales-funnel) and its messages
+    // subcollection are the transcript. Admins read them live in the app. Nobody writes from a client:
+    // chatSend (admin ID token) and the chatPost op (SalesBot's bot key or grant) write with the Admin SDK,
+    // so a bot never gets direct access and a client cannot forge a bot reply.
+    match /chatRooms/{room} {
+      allow read: if isAdmin();
+      allow write: if false;
+      match /messages/{m} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+    }
+
+    // Nightly backup status (issue #111). Written only by the nightlyBackup Function (Admin SDK,
+    // not bound by rules). Admins read it for Admin tools > Backups. Nobody writes from the app.
     match /backups/{id} {
-      allow read, write: if isAllowed() && request.auth.token.email.lower() == 'you@example.com';
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Gmail sync (issue #54). Refresh tokens and sync cursors. Admin SDK only (gmailLink, gmailSync):
+    // no client may read or write, not even admins. (firestore.rules already denies it by default.)
+    match /integrations/{id} {
+      allow read, write: if false;
     }
   }
 }

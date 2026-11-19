@@ -54,7 +54,7 @@ function resetRateLimits() {
 
 // What a key may send. Anything that deletes, voids, sends, grants or changes settings or rules
 // is refused (403); other unknown keys are a 400. Existing botGrant callers are not checked here.
-const BODY_KEYS = new Set(["ops", "patches", "poUpserts", "leadUpserts", "meetingNotesImport", "billingUpserts", "dryRun", "actedFor", "ifUpdatedAt", "requestedBy"]);
+const BODY_KEYS = new Set(["chatPosts", "ops", "patches", "poUpserts", "leadUpserts", "meetingNotesImport", "billingUpserts", "dryRun", "actedFor", "ifUpdatedAt", "requestedBy"]);
 const OP_KEYS = new Set(["dealId", "setStage", "addNote", "clearFollowUp", "setFields", "requestedBy", "markWon", "quoteId", "customerId", "startStage", "csSet", "milestonesUpsert", "touchesAdd", "moveSku", "markPaid", "replySet"]);
 const FORBIDDEN = /^(delete|remove|void|send|grant|grants|revoke|rules|settings|deals?Delete|archive)/i;
 

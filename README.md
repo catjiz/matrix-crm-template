@@ -79,3 +79,12 @@ Backups (`functions/backup.js`) expect a private bucket named `YOUR-PROJECT-ID-b
 
 ## Notes
 Never commit service-account keys, `.env` files or real customer data. `.firebaserc` is gitignored.
+
+## Recent features (synced 2026-11-19)
+- Gmail push (Pub/Sub watch) with PO, payment and shipping detection, plus an admin backfill.
+- Bot events API, orders-to-cash tracking, production tasks and machine scheduling, team roles.
+- Next-phase (unrealized) revenue on Money, job costing V1.
+- Nightly reconcile with auto-fix and a Drift list on Today.
+- Bank invoice sync (pull based, read only) and a Sync button.
+- Shipping log with packing list numbers, shipments, and shipping label costs with a "Shipping to bill" card.
+- In-app sales chat (hidden until a chat transport is configured).

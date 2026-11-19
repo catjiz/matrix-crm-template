@@ -1,6 +1,6 @@
 /**
  * Matrix CRM: Gmail sync (issue #54). Read-only.
- * Logs customer email (owner@ and sales@) on the matching deal timeline, records quote PDFs sent by us,
+ * Logs customer email (owner@ and info@) on the matching deal timeline, records quote PDFs sent by us,
  * and keeps email.lastInboundAt / lastOutboundAt / ball / replyWaiting on each deal.
  *
  * Gmail is only ever called with GET on users.getProfile, users.messages, users.history (gmail.readonly).
@@ -11,7 +11,7 @@
 "use strict";
 
 const MAILBOXES = { "you@example.com": "gmail_owner", "sales@example.com": "gmail_info" };
-const OWN_DOMAIN = "matrix.com";
+const OWN_DOMAIN = "example.com";
 const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 const OAUTH_SCOPES = "openid email " + GMAIL_SCOPE;
 const GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -21,7 +21,7 @@ const APPLY_CHUNK = 150;
 const SNIPPET_MAX = 200;
 const REPLY_WAIT_BUSINESS_MS = 4 * 3600 * 1000;
 const SOURCE = "gmail-sync";
-const ACTOR = "gmail-sync@bots.example";
+const ACTOR = "bot@bots.example";
 const TZ = "America/Los_Angeles";
 // Stages where a quote PDF we send moves the deal to the quote sent stage (once).
 const LEAD_STAGES = ["inbound-jotform", "needs-quotation", "needs-updated-quotation", "needs-quote", "direct-email", "contact-made", "followup-needed"];
@@ -400,7 +400,7 @@ function valueAt(o, path) {
   return path.split(".").reduce((x, k) => (x == null ? undefined : x[k]), o);
 }
 
-// One change log entry per changed deal, by gmail-sync@bots.example, with old and new values; stamps updatedAt.
+// One change log entry per changed deal, by bot@bots.example, with old and new values; stamps updatedAt.
 function logChanges(state, rec, now, action, label) {
   const byId = new Map((state.deals || []).map((d) => [d.id, d]));
   rec.fields.forEach((fields, id) => {
@@ -714,7 +714,7 @@ async function revokeToken(fetchFn, token) {
   return res.ok;
 }
 
-// Every Gmail call below is a GET on users.getProfile, users.messages or users.history.
+// Every Gmail call below is a GET on users.getProfile, users.messages (incl. attachments) or users.history, plus users.watch.
 function makeGmailClient(fetchFn, o) {
   let access = null;
   async function accessToken() {
@@ -736,7 +736,18 @@ function makeGmailClient(fetchFn, o) {
     if (!res.ok) throw httpError(res, "Gmail " + path);
     return res.json();
   }
+  // The one POST: users.watch (push notifications for INBOX and SENT). It changes nothing in the mailbox and works
+  // with gmail.readonly. Nothing here sends, modifies, labels or deletes mail.
+  async function watch(body) {
+    const res = await fetchFn(GMAIL_BASE + "/watch", {
+      method: "POST", headers: { Authorization: "Bearer " + (await accessToken()), "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (!res.ok) throw httpError(res, "Gmail /watch");
+    return res.json();
+  }
   return {
+    watch,
+    getAttachment: (messageId, attachmentId) => get("/messages/" + encodeURIComponent(messageId) + "/attachments/" + encodeURIComponent(attachmentId), { fields: "size,data" }),
     getProfile: () => get("/profile"),
     listMessages: (p) => get("/messages", { q: p.q, pageToken: p.pageToken, maxResults: 500, fields: "messages(id),nextPageToken" }),
     listHistory: (p) => get("/history", { startHistoryId: p.startHistoryId, pageToken: p.pageToken, historyTypes: "messageAdded", maxResults: 500 }),
@@ -751,6 +762,33 @@ function emailTimeline(d) {
 
 // ---- Run ----
 function dayAgoSeconds(now, days) { return Math.floor((Date.parse(now) - days * 86400000) / 1000); }
+
+// Applies parsed messages to the CRM in chunks: last touch, quote sent, threads, review list. holder.ctx is the CRM context,
+// loaded on the first chunk (so a run with no mail reads nothing) and shared by every chunk and mailbox. Returns messages logged.
+async function applyParsed(deps, holder, parsed, now) {
+  let logged = 0;
+  for (let i = 0; i < parsed.length; i += APPLY_CHUNK) {
+    if (!holder.ctx) { const c = await deps.loadContext(); c.index = buildIndex(c.state); c.threads = new Map(); c.seen = { ids: new Set(), addrs: new Set() }; holder.ctx = c; }
+    const ctx = holder.ctx;
+    const chunk = parsed.slice(i, i + APPLY_CHUNK);
+    if (deps.loadThreads) {
+      // Only the stored threads these messages can touch: same thread ids, or threads that include one of their addresses.
+      const ids = [...new Set(chunk.map((m) => m.threadId).filter((x) => x && !ctx.seen.ids.has(x)))];
+      // Addresses are looked up only for mail that matches no contact or domain (the third matching rule).
+      const open = chunk.filter((m) => !skipReason(m) && !matchDeals(ctx.state, ctx.index, allExternal(m)));
+      const addrs = [...new Set([].concat(...open.map((m) => allExternal(m))).filter((x) => !ctx.seen.addrs.has(x)))];
+      ids.forEach((x) => ctx.seen.ids.add(x));
+      addrs.forEach((x) => ctx.seen.addrs.add(x));
+      if (ids.length || addrs.length) (await deps.loadThreads({ threadIds: ids, addresses: addrs })).forEach((t) => { if (t && t.id && !ctx.threads.has(t.id)) ctx.threads.set(t.id, t); });
+    }
+    const r = applyMessages(ctx.state, chunk, { now, index: ctx.index, threads: ctx.threads });
+    await ctx.commit(r);
+    if (r.threads.length && deps.saveThreads) await deps.saveThreads(r.threads);
+    logged += r.logged;
+    if (r.review.size) await deps.saveReview([...r.review.values()], now);
+  }
+  return logged;
+}
 
 // deps: { now(), log(), integrations: [{ key, doc }], makeClient(doc) -> gmail client, saveIntegration(key, patch),
 //   loadContext() -> { state, commit(result) }  reads deals, contacts, customers once per run (only called when there is mail),
@@ -805,26 +843,8 @@ async function runSync(deps) {
           if (e.status !== 404) status.lastError = "message " + id + ": " + String(e.message || e).slice(0, 200);
         }
       }
-      let logged = 0;
-      for (let i = 0; i < parsed.length; i += APPLY_CHUNK) {
-        if (!ctx) { ctx = await deps.loadContext(); ctx.index = buildIndex(ctx.state); ctx.threads = new Map(); ctx.seen = { ids: new Set(), addrs: new Set() }; }
-        const chunk = parsed.slice(i, i + APPLY_CHUNK);
-        if (deps.loadThreads) {
-          // Only the stored threads these messages can touch: same thread ids, or threads that include one of their addresses.
-          const ids = [...new Set(chunk.map((m) => m.threadId).filter((x) => x && !ctx.seen.ids.has(x)))];
-          // Addresses are looked up only for mail that matches no contact or domain (the third matching rule).
-          const open = chunk.filter((m) => !skipReason(m) && !matchDeals(ctx.state, ctx.index, allExternal(m)));
-          const addrs = [...new Set([].concat(...open.map((m) => allExternal(m))).filter((x) => !ctx.seen.addrs.has(x)))];
-          ids.forEach((x) => ctx.seen.ids.add(x));
-          addrs.forEach((x) => ctx.seen.addrs.add(x));
-          if (ids.length || addrs.length) (await deps.loadThreads({ threadIds: ids, addresses: addrs })).forEach((t) => { if (t && t.id && !ctx.threads.has(t.id)) ctx.threads.set(t.id, t); });
-        }
-        const r = applyMessages(ctx.state, chunk, { now, index: ctx.index, threads: ctx.threads });
-        await ctx.commit(r);
-        if (r.threads.length && deps.saveThreads) await deps.saveThreads(r.threads);
-        logged += r.logged;
-        if (r.review.size) await deps.saveReview([...r.review.values()], now);
-      }
+      const holder = { get ctx() { return ctx; }, set ctx(v) { ctx = v; } };
+      const logged = await applyParsed(deps, holder, parsed, now);
       out.logged += logged;
       status = Object.assign(status, {
         historyId: nextHistoryId, backfill, messagesLogged: (doc.messagesLogged || 0) + logged,
@@ -872,5 +892,5 @@ module.exports = {
   ACTOR, LEAD_STAGES, STALE_DEFAULT_DAYS, healthWarning, runStale, applyStale, staleDaysFor, lastTouchMs, upsertThread, mergeInfo, allExternal, ptDay, addBusinessDays,
   MAILBOXES, GMAIL_SCOPE, OAUTH_SCOPES, GMAIL_BASE, BACKFILL_DAYS, MAX_MESSAGES_PER_RUN, SNIPPET_MAX, SOURCE, FREE_MAIL,
   normEmail, domainOf, parseAddressList, parseMessage, skipReason, threadUrl, isQuotePdf, businessMsBetween, isReplyWaiting,
-  emailTimeline, exchangeCode, revokeToken, makeGmailClient, mergeReview, mergeDealChanges, buildIndex, matchDeals, externalAddresses, applyMessages, ageReplies, runSync,
+  applyParsed, emailTimeline, exchangeCode, revokeToken, makeGmailClient, mergeReview, mergeDealChanges, buildIndex, matchDeals, externalAddresses, applyMessages, ageReplies, runSync,
 };

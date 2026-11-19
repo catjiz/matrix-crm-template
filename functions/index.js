@@ -13,6 +13,8 @@ const BK = require("./bot-keys");
 const BACKUP = require("./backup");
 const GS = require("./gmail-sync");
 const LEAD_ALERT = require("./lead-alert");
+const CHAT_TRANSPORT = require("./chat-transport");
+const createChat = require("./chat");
 const admin = require("firebase-admin");
 
 setGlobalOptions({ region: "us-central1", maxInstances: 10 });
@@ -466,6 +468,36 @@ function applyOp(deal, op, state, botEmail) {
   return changes;
 }
 
+// SalesBot chat (issue #138). The transport is #98's seam (functions/chat-transport.js).
+const chat = createChat({
+  db, M, readWorkspace, planWorkspaceWrite, writeWorkspace, nowIso,
+  getTransport: () => CHAT_TRANSPORT.getTransport(),
+});
+
+// Browser call from the deal page and the Sales Funnel chat. Admin ID token only. The context block is
+// built here, never by the browser. Replies come back through chatPost (patchDeals) or the Slack bridge.
+exports.chatSend = onRequest({ cors: false }, async (req, res) => {
+  cors(res);
+  if (req.method === "OPTIONS") {
+    res.status(204).send("");
+    return;
+  }
+  if (req.method !== "POST") {
+    json(res, 405, { error: "Use POST" });
+    return;
+  }
+  try {
+    const decoded = await verifyBearer(req);
+    const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+    const auth = await authorizeCaller(decoded, null);
+    json(res, 200, await chat.send(auth, body));
+  } catch (e) {
+    const status = e.status || 500;
+    if (status >= 500) console.error("chatSend error", e);
+    json(res, status, { ok: false, error: e.message || String(e) });
+  }
+});
+
 exports.patchDeals = onRequest({ cors: false }, async (req, res) => {
   cors(res);
   if (req.method === "OPTIONS") {
@@ -496,6 +528,27 @@ exports.patchDeals = onRequest({ cors: false }, async (req, res) => {
     // Billing charges and Bank invoices (issues #55, #124): one billing write op. No delete or void through the API.
     const billingUpserts = Array.isArray(body.billingUpserts) ? body.billingUpserts : [];
     const dryRun = body.dryRun === true;
+    // SalesBot chat replies (issue #138): chatPosts [{ roomId, text }], on their own. Needs chat: write on the grant or key.
+    const chatPosts = Array.isArray(body.chatPosts) ? body.chatPosts : null;
+    if (chatPosts) {
+      if (ops.length || patches.length || poUpserts.length || leadCount || meetingNotes.length || billingUpserts.length) {
+        json(res, 400, { error: "Send chatPosts on their own, not with ops, patches or upserts" });
+        return;
+      }
+      let chatAuth;
+      if (keyHeader) {
+        chatAuth = await authorizeBotKey(keyHeader, body.actedFor || null);
+        const refusedChat = BK.checkKeyRequest(body);
+        if (refusedChat) {
+          json(res, refusedChat.status, { ok: false, error: refusedChat.error });
+          return;
+        }
+      } else {
+        chatAuth = await authorizeCaller(decoded, body.actedFor || null);
+      }
+      json(res, 200, await chat.post(chatAuth, chatPosts));
+      return;
+    }
     if (!ops.length && !patches.length && !poUpserts.length && !leadCount && !meetingNotes.length && !billingUpserts.length) {
       json(res, 400, { error: "body.ops, body.patches, body.poUpserts, body.leadUpserts, body.meetingNotesImport or body.billingUpserts must be non-empty" });
       return;
@@ -814,6 +867,83 @@ exports.patchDeals = onRequest({ cors: false }, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// POST /events (issue #148, ERP-3). Bots report facts; the shared rules table in migrate-v12.js
+// (EVENT_RULES, applyEvent) decides what each fact does. Needs events: write on the bot grant or key (or
+// the admin role). Evidence is required (400), the same event twice is a no-op, and every applied event
+// writes a timeline entry and change log entries (by = the bot, source = the bot id, evidence id) in the
+// same transaction. Email is never touched. The SOP owner check does not apply: events are facts, and the
+// events: write grant is the permission. See docs/EVENTS_API.md.
+// ---------------------------------------------------------------------------
+const EVENT_SNAPSHOT_TYPES = new Set(["lead_created", "po_received", "payment_received"]);
+
+exports.events = onRequest({ cors: false }, async (req, res) => {
+  cors(res);
+  if (req.method === "OPTIONS") {
+    res.status(204).send("");
+    return;
+  }
+  if (req.method !== "POST") {
+    json(res, 405, { error: "Use POST" });
+    return;
+  }
+  try {
+    const keyHeader = String(req.get("X-Matrix-Bot-Key") || "").trim();
+    const decoded = keyHeader ? null : await verifyBearer(req);
+    const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+    const auth = keyHeader ? await authorizeBotKey(keyHeader, body.actedFor || null) : await authorizeCaller(decoded, body.actedFor || null);
+    if (!auth.isAdmin && !(auth.grant && auth.grant.sections && auth.grant.sections.events === "write")) {
+      json(res, 403, { ok: false, error: "events needs a bot grant or key with events: write, or the admin role" });
+      return;
+    }
+    const dryRun = body.dryRun === true;
+    const botId = auth.sopBotId || auth.email;
+    const workspaceRef = db.doc(WORKSPACE_PATH);
+
+    const result = await db.runTransaction(async (tx) => {
+      const ws = await readWorkspace(tx, workspaceRef);
+      const doc = ws.doc;
+      const state = ws.state;
+      if (!state || !Array.isArray(state.deals)) {
+        const err = new Error("workspace/main.state.deals missing");
+        err.status = 500;
+        throw err;
+      }
+      if (state.settings && state.settings.botWritesFrozen && !auth.isAdmin) {
+        const err = new Error("Bot writes are frozen (kill switch)");
+        err.status = 423;
+        throw err;
+      }
+      const before = JSON.stringify(state);
+      const at = nowIso();
+      const out = M.applyEvent(state, body, {
+        by: auth.email, botId, actedFor: auth.actedFor, at,
+        isAdmin: auth.isAdmin, grantSections: null, // events: write is the permission; no per-board check
+      });
+      if (out.status === "duplicate" || dryRun) return Object.assign({ dryRun }, out);
+      const plan = planWorkspaceWrite(ws, state, { bulk: false, isAdmin: auth.isAdmin });
+      const patch = { updatedAt: at, updatedBy: auth.email };
+      if (auth.actedFor) patch.actedFor = auth.actedFor;
+      if (EVENT_SNAPSHOT_TYPES.has(body.type)) {
+        writeSnapshot(tx, {
+          label: "before-event-" + body.type,
+          stateUpdatedAt: doc.updatedAt || null,
+          takenAt: at,
+          takenBy: auth.email,
+          actedFor: auth.actedFor || null,
+        }, before);
+      }
+      writeWorkspace(tx, workspaceRef, plan, state, patch);
+      return Object.assign({ updatedAt: at }, out);
+    });
+    json(res, 200, { ok: true, ...result });
+  } catch (e) {
+    const status = e.status || 500;
+    if (status >= 500) console.error("events error", e);
+    json(res, status, { ok: false, error: e.message || String(e) });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Live Jotform intake (issue #11). The Jotform form webhook POSTs each submission to
 // /api/jotformIntake?key=SECRET. The lead is written with the same rules as bot lead imports
 // (applyLeadUpserts): dedupe, audit, no deletes, no overwrites. Attributed to jotform-intake.
@@ -1103,10 +1233,10 @@ async function sweepAfterBackup() {
 }
 
 exports.nightlyBackup = onSchedule(
-  { schedule: "15 2 * * *", timeZone: BACKUP.TZ, region: "us-central1", timeoutSeconds: 540, memory: "512MiB" },
+  { schedule: "15 2 * * *", timeZone: BACKUP.TZ, region: "us-central1", timeoutSeconds: 540, memory: "1GiB" },
   async () => {
     const status = await BACKUP.runBackup({ db, bucket: backupBucket() });
-    console.log("nightlyBackup", status.status, status.date, status.bytes);
+    console.log("nightlyBackup " + status.status + " " + status.date + " " + status.bytes + " snapshotsInline=" + (status.snapshotsInline || 0) + " snapshotsArchived=" + (status.snapshotsArchived || 0));
     if (status.status !== "ok") throw new Error("nightlyBackup failed: " + status.error);
     await sweepAfterBackup();
   }
@@ -1235,7 +1365,58 @@ exports.csProjects = onRequest({ cors: false }, async (req, res) => {
   }
 });
 
-// Gmail sync (issue #54): gmailSync (every 15 minutes) and gmailLink (admin link and unlink). Read-only Gmail.
-Object.assign(exports, require("./gmail-functions")({
-  db, M, WORKSPACE_PATH, readWorkspace, planWorkspaceWrite, writeWorkspace, verifyBearer, cors, json, nowIso,
-}));
+// Gmail (issues #54, #147): gmailPush (Pub/Sub gmail-push), gmailDaily (watch renewal, stale sweep), gmailLink (admin link
+// and unlink) and gmailBackfill (admin, manual). Read-only Gmail. The 15 minute gmailSync schedule is gone.
+const GMAIL_FUNCTIONS = require("./gmail-functions")({
+  db, M, WORKSPACE_PATH, readWorkspace, planWorkspaceWrite, writeWorkspace, writeSnapshot, verifyBearer, cors, json, nowIso,
+});
+Object.assign(exports, GMAIL_FUNCTIONS);
+
+// Nightly reconcile (issue #149, ERP-4): 02:00 Pacific, before the 02:15 backup. The safety net for drift the event
+// syncs missed. Auto-fixes go through the ERP-3 event rules (source reconcile); the rest becomes Drift tasks on Today.
+// Needs the Gmail OAuth secrets only to renew a watch that expires within 48 hours. No Bank call, no mail write.
+const RECONCILE = require("./reconcile");
+const BANK = require("./bank-sync");
+const BANK_API_KEY = defineSecret("BANK_API_KEY");
+exports.nightlyReconcile = onSchedule(
+  { schedule: "0 2 * * *", timeZone: RECONCILE.TZ, region: "us-central1", timeoutSeconds: 540, memory: "512MiB", secrets: GMAIL_FUNCTIONS.reconcileHooks.secrets.concat([BANK_API_KEY]) },
+  async () => {
+    const hooks = GMAIL_FUNCTIONS.reconcileHooks;
+    const out = await RECONCILE.runNightlyReconcile({
+      db, M, WORKSPACE_PATH, readWorkspace, planWorkspaceWrite, writeWorkspace, writeSnapshot, nowIso,
+      loadBank: () => BANK.loadBank(fetch, BANK_API_KEY.value()),
+      loadThreads: hooks.loadThreads, loadIntegrations: hooks.loadIntegrations, renewWatches: hooks.renewWatches,
+    });
+    console.log("nightlyReconcile", out.skipped || out.digest, "checked", out.checked);
+  }
+);
+
+// Bank sync now (issue #146, ERP-1). POST, admin ID token or a bot key with billing: write. Default is a dry run; apply: true
+// writes (snapshot first, source bank-sync). Body may carry invoices (and customers) instead of fetching, for tests and bot-fed
+// syncs. Read only against Bank. The key never leaves the function.
+exports.bankSyncNow = onRequest({ cors: false, timeoutSeconds: 120, secrets: [BANK_API_KEY] }, async (req, res) => {
+  cors(res);
+  if (req.method === "OPTIONS") { res.status(204).send(""); return; }
+  if (req.method !== "POST") { json(res, 405, { error: "Use POST" }); return; }
+  try {
+    const keyHeader = String(req.get("X-Matrix-Bot-Key") || "").trim();
+    const auth = keyHeader ? await authorizeBotKey(keyHeader, null) : await authorizeCaller(await verifyBearer(req), null);
+    const level = auth.grant && auth.grant.sections ? auth.grant.sections.billing : null;
+    if (!auth.isAdmin && level !== "write") { json(res, 403, { ok: false, error: "Admin only, or a bot key with billing: write" }); return; }
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    let data;
+    if (Array.isArray(body.invoices)) data = { invoices: body.invoices, customers: Array.isArray(body.customers) ? body.customers : [] };
+    else data = await BANK.loadBank(fetch, BANK_API_KEY.value());
+    if (data.noKey) { json(res, 200, { ok: true, bank: "no key" }); return; }
+    if (data.error) { json(res, 502, { ok: false, error: data.error }); return; }
+    const out = await BANK.syncWorkspace(
+      { db, M, WORKSPACE_PATH, readWorkspace, planWorkspaceWrite, writeWorkspace, writeSnapshot, nowIso },
+      { apply: body.apply === true, invoices: data.invoices, customers: data.customers }
+    );
+    json(res, 200, Object.assign({ ok: true }, out));
+  } catch (e) {
+    const status = e.status || 500;
+    if (status >= 500) console.error("bankSyncNow error", e && e.message);
+    json(res, status, { ok: false, error: e.message || String(e) });
+  }
+});

@@ -828,6 +828,123 @@
       tile('potential', 'ARR potential', a.potential, 'Every open lead') + '</div>';
   }
 
+  // ---- Next-phase money (issue #165). Expected, not booked. Reads state only; counted nowhere else. ----
+  function shortMoney(n) {
+    n = Number(n) || 0;
+    if (n >= 1000) return '$' + (Math.round(n / 100) / 10).toString().replace(/\.0$/, '') + 'k';
+    return '$' + Math.round(n);
+  }
+
+  function nextPhaseTileHtml() {
+    var t = StuffMigrate.nextPhaseTotals(allCards());
+    return '<div class="arr-headline" id="nextphase-headline"><div class="arr-tile arr-nextphase">' +
+      '<span class="arr-label">Next-phase money</span>' +
+      '<strong class="arr-value">' + formatMoney(t.raw) + '</strong>' +
+      '<span class="arr-count">Likely ' + formatMoney(t.weighted) + ' &middot; ' + t.count + ' next phase' + (t.count === 1 ? '' : 's') + '</span>' +
+      '<span class="muted-note">Not booked yet</span></div></div>';
+  }
+
+  function nextPhaseChipHtml(deal) {
+    var first = StuffMigrate.openNextPhases(deal)[0];
+    if (!first) return '';
+    return '<span class="badge badge-nextphase" title="Next phase, not booked yet. Likely ' + escapeHtml(formatMoney((Number(first.amount) || 0) * (Number(first.confidence) || 0) / 100)) + '.">Next: ' +
+      escapeHtml(first.phase) + ' ' + escapeHtml(shortMoney(first.amount)) + '</span>';
+  }
+
+  // The "Next phases" block on a card's page: list, one-tap suggestion, Edit / Mark realized / Drop.
+  function renderNextPhases(root, deal) {
+    if (!root || !deal) return;
+    var items = Array.isArray(deal.nextPhases) ? deal.nextPhases.filter(function (p) { return p && typeof p === 'object'; }) : [];
+    var sugg = StuffMigrate.suggestNextPhase(deal);
+    if (!items.length && !sugg) { root.innerHTML = ''; return; }
+    var editingId = root.getAttribute('data-editing') || '';
+    function rerender() {
+      var fresh = getDeal(deal.id) || deal;
+      renderNextPhases(root, fresh);
+      if (activeView === 'board') renderBoard();
+      var tile = document.getElementById('nextphase-headline');
+      if (tile) tile.outerHTML = nextPhaseTileHtml();
+    }
+    function form(p) {
+      return '<div class="np-form" data-np-form="' + escapeHtml(p.id || '') + '"><div class="row">' +
+        '<div class="field"><label>Phase</label><input type="text" data-np="phase" value="' + escapeHtml(p.phase || '') + '" /></div>' +
+        '<div class="field"><label>Amount</label><input type="number" min="0" step="1" inputmode="decimal" data-np="amount" value="' + escapeHtml(String(p.amount || 0)) + '" /></div>' +
+        '<div class="field"><label>Expected date</label><input type="date" data-np="expectedDate" value="' + escapeHtml(p.expectedDate || '') + '" /></div>' +
+        '<div class="field"><label>Chance %</label><input type="number" min="0" max="100" step="5" inputmode="numeric" data-np="confidence" value="' + escapeHtml(String(p.confidence == null ? 50 : p.confidence)) + '" /></div>' +
+        '</div><div class="admin-actions"><button type="button" class="secondary" data-np-save>Save</button> <button type="button" class="ghost" data-np-cancel>Cancel</button></div></div>';
+    }
+    var html = '<div class="section-title">Next phases <span class="muted-note">Not booked yet</span></div><ul class="np-list">';
+    items.forEach(function (p) {
+      var open = p.status === 'open';
+      if (open && editingId === p.id) { html += '<li class="np-item">' + form(p) + '</li>'; return; }
+      var ref = p.realizedRef ? ' (' + escapeHtml(p.realizedRef.type + ' ' + p.realizedRef.id) + ')' : '';
+      html += '<li class="np-item' + (open ? '' : ' np-done') + '"><span class="np-main"><strong>' + escapeHtml(p.phase || '') + '</strong> ' + escapeHtml(formatMoney(p.amount)) +
+        (p.expectedDate ? ' by ' + escapeHtml(p.expectedDate) : '') + ' &middot; ' + escapeHtml(String(Number(p.confidence) || 0)) + '%' +
+        (open ? '' : ' &middot; ' + (p.status === 'realized' ? 'Realized' : 'Dropped') + (p.status === 'realized' ? ref : '')) + '</span>' +
+        (open ? '<span class="np-actions"><button type="button" class="link-btn" data-np-edit="' + escapeHtml(p.id) + '">Edit</button> ' +
+          '<button type="button" class="link-btn" data-np-realize="' + escapeHtml(p.id) + '">Mark realized</button> ' +
+          '<button type="button" class="link-btn" data-np-drop="' + escapeHtml(p.id) + '">Drop</button></span>' : '') + '</li>';
+    });
+    html += '</ul>';
+    if (editingId === 'new') html += form({ phase: '', amount: 0, expectedDate: '', confidence: 50 });
+    else html += '<div class="admin-actions">' +
+      (sugg ? '<button type="button" class="secondary" data-np-suggest>Add: ' + escapeHtml(sugg.phase) + ' ' + escapeHtml(formatMoney(sugg.amount)) + ', ' + sugg.confidence + '%</button> ' : '') +
+      '<button type="button" class="ghost" data-np-new>Add other</button></div>';
+    root.innerHTML = html;
+
+    function commit(raw, action, detail, src) {
+      var d = getDeal(deal.id) || deal;
+      var at = nowIso();
+      var r = StuffMigrate.upsertNextPhase(d, raw, { at: at, source: src || 'human' });
+      if (r.action === 'rejected') { alert('Could not save: ' + r.bad.join(', ')); return false; }
+      if (r.action !== 'unchanged') {
+        d.updatedAt = at;
+        logChange(action, 'lead', d.id, detail + ' (next phase ' + r.item.phase + ' ' + formatMoney(r.item.amount) + ')');
+        save();
+      }
+      root.removeAttribute('data-editing');
+      rerender();
+      return true;
+    }
+    function readForm(box) {
+      var o = {};
+      box.querySelectorAll('[data-np]').forEach(function (i) { o[i.getAttribute('data-np')] = i.value; });
+      return o;
+    }
+    var sb = root.querySelector('[data-np-suggest]');
+    if (sb) sb.addEventListener('click', function () { commit(sugg, 'next-phase-add', 'Added suggested', 'suggested'); });
+    var nb = root.querySelector('[data-np-new]');
+    if (nb) nb.addEventListener('click', function () { root.setAttribute('data-editing', 'new'); renderNextPhases(root, getDeal(deal.id) || deal); });
+    root.querySelectorAll('[data-np-edit]').forEach(function (b) {
+      b.addEventListener('click', function () { root.setAttribute('data-editing', b.getAttribute('data-np-edit')); renderNextPhases(root, getDeal(deal.id) || deal); });
+    });
+    root.querySelectorAll('[data-np-cancel]').forEach(function (b) {
+      b.addEventListener('click', function () { root.removeAttribute('data-editing'); renderNextPhases(root, getDeal(deal.id) || deal); });
+    });
+    root.querySelectorAll('[data-np-save]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var box = b.closest('.np-form');
+        var id = box.getAttribute('data-np-form');
+        var raw = readForm(box);
+        if (id) raw.id = id; else raw.source = 'human';
+        commit(raw, id ? 'next-phase-edit' : 'next-phase-add', id ? 'Edited' : 'Added', 'human');
+      });
+    });
+    root.querySelectorAll('[data-np-realize]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var d = getDeal(deal.id) || deal;
+        var id = b.getAttribute('data-np-realize');
+        var it = d.nextPhases.filter(function (p) { return p.id === id; })[0];
+        var cand = StuffMigrate.nextPhaseRealizeCandidates(state, d, it)[0] || null;
+        commit({ id: id, status: 'realized', realizedRef: cand ? { type: cand.type, id: cand.id } : null }, 'next-phase-realize',
+          'Marked realized' + (cand ? ' (' + cand.label + ')' : ''), 'human');
+      });
+    });
+    root.querySelectorAll('[data-np-drop]').forEach(function (b) {
+      b.addEventListener('click', function () { commit({ id: b.getAttribute('data-np-drop'), status: 'dropped' }, 'next-phase-drop', 'Dropped', 'human'); });
+    });
+  }
+
   function renderPipelineTotal(stages) {
     var board = document.getElementById('board');
     if (!board) return;
@@ -959,7 +1076,14 @@
 
   function normalizeTask(t) {
     if (!t || typeof t !== 'object') return null;
-    return {
+    var prod = t.kind === 'production' ? {
+      kind: 'production', jobRef: t.jobRef || null, type: t.type || 'other', assignee: t.assignee || 'Production team',
+      scheduledDate: t.scheduledDate || null, qty: t.qty == null ? null : t.qty, part: t.part || null, customer: t.customer || null,
+      status: t.status || (t.done ? 'done' : 'todo'), blockedReason: t.blockedReason || null, notes: t.notes || null,
+      entityType: t.entityType || null, entityId: t.entityId || null,
+      updatedAt: t.updatedAt || null, updatedBy: t.updatedBy || null, source: t.source || 'production'
+    } : null;
+    return Object.assign({
       id: t.id || uid(),
       title: String(t.title || '').trim() || 'Untitled task',
       dueDate: t.dueDate || null,
@@ -984,7 +1108,7 @@
       entityId: t.entityId || null,
       inheritedFromLeadId: t.inheritedFromLeadId || null,
       today: !!t.today
-    };
+    }, prod || {});
   }
 
   function normalizeState(parsed) {
@@ -1076,7 +1200,7 @@
     if (parsed.importedFrom) out.importedFrom = parsed.importedFrom;
     if (parsed.importedAt) out.importedAt = parsed.importedAt;
     // v12: Customers, Contacts, FileRefs, change log, proposals, settings
-    ['customers', 'contacts', 'files', 'changeLog', 'proposals', 'projects', 'skus', 'skuEvents', 'materialLines', 'materials', 'vendors', 'vendorQuotes', 'customerQuotes', 'customerPos', 'billingEntries'].forEach(function (k) {
+    ['customers', 'contacts', 'files', 'changeLog', 'proposals', 'projects', 'skus', 'skuEvents', 'materialLines', 'materials', 'vendors', 'vendorQuotes', 'customerQuotes', 'customerPos', 'billingEntries', 'orders', 'costEntries', 'shipments', 'shippingLabels', 'machines', 'machineSlots'].forEach(function (k) {
       out[k] = Array.isArray(parsed[k]) ? JSON.parse(JSON.stringify(parsed[k])) : [];
     });
     out.deals.forEach(function (d) { d.kind = 'lead'; });
@@ -1781,6 +1905,206 @@
   }
 
   // Deep link from the lead alert webhook: https://YOUR-PROJECT-ID.web.app/#lead=<id>. Waits until the lead is loaded.
+  // =====================================================================
+  // SalesBot chat (issue #138). A "SalesBot" tab on every lead (room deal:{id}) and a Sales Funnel
+  // chat from the CRM board header (room sales-funnel). The transcript is chatRooms/{room}/messages,
+  // read live. Sending goes through the chatSend Function, which adds the deal context server side.
+  // Admins in cloud mode only. Pure rules (sorting, merge, typing, unread) are in migrate-v12.js.
+  // =====================================================================
+  var chatRoomsById = {};
+  var chatRoomsUnsub = null;
+  var chatRoomsFailed = false;
+  var chatMount = null; // { roomId, host, unsub, timer, rows, pending, error }
+  var chatDrafts = {};
+
+  function chatApi() { var a = accessApi(); return a && a.chat ? a.chat : null; }
+  // #98 sets settings.chatTransport (a name, for example 'slack') once a ChatTransport is wired.
+  // Until then the whole SalesBot chat UI stays hidden, so nothing ever shows as not delivered.
+  function chatTransportConfigured() { return !!(state && state.settings && state.settings.chatTransport); }
+  function chatAvailable() { return isAdmin() && cloudReady() && !!chatApi() && chatTransportConfigured(); }
+  function chatSeenGet(roomId) { try { return localStorage.getItem('chatSeen:' + roomId) || ''; } catch (e) { return ''; } }
+  function chatSeenSet(roomId) {
+    var room = chatRoomsById[roomId];
+    var at = new Date().toISOString();
+    if (room && room.lastBotMessageAt && room.lastBotMessageAt > at) at = room.lastBotMessageAt;
+    try { localStorage.setItem('chatSeen:' + roomId, at); } catch (e) { /* ignore */ }
+  }
+  function chatRoomUnread(roomId) { return StuffMigrate.chatUnread(chatRoomsById[roomId], chatSeenGet(roomId)); }
+
+  function startChatRooms() {
+    if (chatRoomsUnsub || chatRoomsFailed || !chatAvailable()) return;
+    try {
+      chatRoomsUnsub = chatApi().watchRooms(function (rows) {
+        chatRoomsById = {};
+        rows.forEach(function (r) { chatRoomsById[r.id] = r; });
+        if (chatMount) chatSeenSet(chatMount.roomId);
+        refreshChatDots();
+      }, function () { chatRoomsFailed = true; chatRoomsUnsub = null; });
+    } catch (e) { chatRoomsFailed = true; }
+  }
+
+  function chatDotHtml(deal) {
+    if (!chatAvailable() || !chatRoomUnread('deal:' + deal.id)) return '';
+    return '<span class="card-chat-dot" role="img" aria-label="New reply from SalesBot" title="New reply from SalesBot"></span>';
+  }
+
+  function refreshChatDots() {
+    document.querySelectorAll('.card[data-id]').forEach(function (el) {
+      var on = chatAvailable() && chatRoomUnread('deal:' + el.getAttribute('data-id'));
+      var dot = el.querySelector('.card-chat-dot');
+      if (on && !dot) el.insertAdjacentHTML('afterbegin', chatDotHtml({ id: el.getAttribute('data-id') }));
+      else if (!on && dot) dot.remove();
+    });
+    var tab = document.getElementById('lt-salesbot');
+    if (tab && activeDetailId) {
+      var tdot = tab.querySelector('.chat-tab-dot');
+      var unread = chatRoomUnread('deal:' + activeDetailId) && leadTab !== 'salesbot';
+      if (unread && !tdot) tab.insertAdjacentHTML('beforeend', ' <span class="chat-tab-dot" aria-label="New reply"></span>');
+      else if (!unread && tdot) tdot.remove();
+    }
+    updateFunnelChatButton();
+  }
+
+  function updateFunnelChatButton() {
+    var btn = document.getElementById('btn-funnel-chat');
+    if (!btn) return;
+    var sec = currentSection();
+    var show = chatAvailable() && !!sec && isCrmBoard(sec);
+    btn.hidden = !show;
+    var dot = btn.querySelector('.chat-btn-dot');
+    if (dot) dot.hidden = !(show && chatRoomUnread('sales-funnel'));
+  }
+
+  function chatPanelHtml(title, note) {
+    return '<div class="chat-panel">' +
+      '<div class="chat-head"><strong>' + escapeHtml(title) + '</strong><span class="muted-note">' + escapeHtml(note) + '</span></div>' +
+      '<div class="chat-log" role="log" aria-live="polite" tabindex="0"></div>' +
+      '<div class="chat-typing muted-note" hidden>SalesBot is typing...</div>' +
+      '<div class="chat-error" role="alert" hidden></div>' +
+      '<form class="chat-form"><textarea class="chat-input" rows="2" aria-label="Message to SalesBot" placeholder="Ask SalesBot, for example: draft a follow-up"></textarea>' +
+      '<button type="submit" class="chat-send">Send</button></form></div>';
+  }
+
+  function chatMsgHtml(m) {
+    var mine = m.role === 'user';
+    var meta = fmtWhen(m.at);
+    if (m.pending) meta = 'Sending...';
+    else if (m.status === 'queued') meta += ' (not delivered: chat bridge not connected yet)';
+    else if (m.status === 'failed') meta += ' (not delivered' + (m.error ? ': ' + m.error : '') + ')';
+    return '<div class="chat-msg ' + (mine ? 'chat-msg-user' : 'chat-msg-bot') + (m.pending ? ' is-pending' : '') + '">' +
+      '<div class="chat-who">' + (mine ? 'You' : 'SalesBot') + '</div>' +
+      '<div class="chat-text">' + escapeHtml(m.text || '') + '</div>' +
+      '<div class="chat-meta muted-note">' + escapeHtml(meta) + '</div></div>';
+  }
+
+  function renderChat(m) {
+    var host = m.host;
+    var log = host.querySelector('.chat-log');
+    if (!log) return;
+    var rows = StuffMigrate.chatMergeMessages(m.rows, m.pending);
+    var atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+    log.innerHTML = rows.length ? rows.map(chatMsgHtml).join('') : '<p class="muted-note">No messages yet.</p>';
+    if (atEnd) log.scrollTop = log.scrollHeight;
+    host.querySelector('.chat-typing').hidden = !StuffMigrate.chatIsWaiting(rows, new Date().toISOString());
+    var err = host.querySelector('.chat-error');
+    err.hidden = !m.error;
+    err.textContent = m.error || '';
+  }
+
+  function unmountChat() {
+    if (!chatMount) return;
+    if (chatMount.unsub) { try { chatMount.unsub(); } catch (e) { /* ignore */ } }
+    if (chatMount.timer) clearInterval(chatMount.timer);
+    chatMount = null;
+  }
+
+  function mountChat(host, roomId, title, note) {
+    unmountChat();
+    host.innerHTML = chatPanelHtml(title, note);
+    var m = chatMount = { roomId: roomId, host: host, unsub: null, timer: null, rows: [], pending: [], error: '' };
+    var input = host.querySelector('.chat-input');
+    input.value = chatDrafts[roomId] || '';
+    input.addEventListener('input', function () { chatDrafts[roomId] = input.value; });
+    function submit() {
+      var text = input.value.trim();
+      if (!text) return;
+      var clientId = 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+      var row = { id: 'p_' + clientId, clientId: clientId, role: 'user', text: text, at: new Date().toISOString(), pending: true };
+      m.pending.push(row);
+      m.error = '';
+      input.value = '';
+      chatDrafts[roomId] = '';
+      renderChat(m);
+      chatApi().send(roomId, text, clientId).then(function (r) {
+        if (r && r.status === 'failed') { m.error = 'SalesBot did not get that' + (r.error ? ': ' + r.error : '') + '.'; renderChat(m); }
+      }, function (err) {
+        m.pending = m.pending.filter(function (p) { return p !== row; });
+        m.error = 'Could not send: ' + (err && err.message ? err.message : 'try again') + '.';
+        if (!input.value) { input.value = text; chatDrafts[roomId] = text; }
+        renderChat(m);
+      });
+    }
+    host.querySelector('.chat-form').addEventListener('submit', function (e) { e.preventDefault(); submit(); });
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+    });
+    try {
+      m.unsub = chatApi().watchMessages(roomId, function (rows) {
+        m.rows = rows;
+        var seen = {};
+        rows.forEach(function (r) { if (r.clientId) seen[r.clientId] = true; });
+        m.pending = m.pending.filter(function (p) { return !seen[p.clientId]; });
+        m.error = m.error && /^Could not load/.test(m.error) ? '' : m.error;
+        renderChat(m);
+        chatSeenSet(roomId);
+        refreshChatDots();
+      }, function (err) {
+        m.error = 'Could not load the conversation' + (err && err.code === 'permission-denied' ? ' (chat rules are not deployed yet)' : '') + '.';
+        renderChat(m);
+      });
+    } catch (e) {
+      m.error = 'Could not load the conversation.';
+    }
+    // Typing state times out on its own; re-check now and then, and stop when the panel is gone.
+    m.timer = setInterval(function () {
+      if (!document.body.contains(host)) { unmountChat(); return; }
+      renderChat(m);
+    }, 15000);
+    renderChat(m);
+    chatSeenSet(roomId);
+  }
+
+  function mountLeadChat() {
+    var host = document.getElementById('d-chat-root');
+    if (!host || !activeDetailId) return;
+    if (chatMount && chatMount.host === host && chatMount.roomId === 'deal:' + activeDetailId) return;
+    mountChat(host, 'deal:' + activeDetailId, 'SalesBot', 'Sales bot. Each message carries this deal: stage, contact, values, recent touches, email threads, open items.');
+    refreshChatDots();
+  }
+
+  function closeFunnelChat() {
+    var d = document.getElementById('chat-drawer');
+    if (d) { unmountChat(); d.remove(); }
+  }
+
+  function openFunnelChat() {
+    if (!chatAvailable()) return;
+    closeFunnelChat();
+    var d = document.createElement('div');
+    d.className = 'chat-drawer';
+    d.id = 'chat-drawer';
+    d.setAttribute('role', 'dialog');
+    d.setAttribute('aria-label', 'Sales Funnel chat');
+    d.innerHTML = '<div class="chat-drawer-bar"><strong>Sales Funnel chat</strong><button type="button" class="ghost" id="chat-drawer-close">Close</button></div><div class="chat-drawer-body"></div>';
+    document.body.appendChild(d);
+    d.querySelector('#chat-drawer-close').addEventListener('click', closeFunnelChat);
+    d.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeFunnelChat(); });
+    mountChat(d.querySelector('.chat-drawer-body'), 'sales-funnel', 'SalesBot', 'Gets the pipeline summary with each message: counts and value per stage, stale and reply-waiting leads.');
+    refreshChatDots();
+    var input = d.querySelector('.chat-input');
+    if (input) input.focus();
+  }
+
   function openLeadFromHash() {
     var m = /^#lead=([^&]+)/.exec(window.location.hash || '');
     if (!m) return;
@@ -2265,7 +2589,7 @@
       menuBtn.classList.toggle('active', !!menuEditMode);
       menuBtn.textContent = menuEditMode ? 'Done editing' : 'Edit menu';
     }
-    if (menuEditMode) { renderRailEditor(rail); return; }
+    if (menuEditMode && !floorMode()) { renderRailEditor(rail); return; }
     // Phone drawer close button (hidden on wider screens by CSS).
     var railClose = document.createElement('button');
     railClose.type = 'button';
@@ -2274,6 +2598,23 @@
     railClose.innerHTML = '<span aria-hidden="true">&times;</span> Close';
     railClose.addEventListener('click', function () { if (navOpen) toggleNav(); });
     rail.appendChild(railClose);
+    // Production and viewer roles (#156): Today, Week and Jobs only. Nothing else in the menu.
+    if (floorMode()) {
+      var psec = floorProductionSection();
+      FLOOR_PROD_VIEWS.forEach(function (v) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'rail-item floor-rail-item' + (activeView === 'board' && psec && activeBoardId === psec.id && productionView() === v[0] ? ' active' : '');
+        b.setAttribute('data-rail', 'floor-' + v[0]);
+        var l = document.createElement('span');
+        l.className = 'rail-item-label';
+        l.textContent = v[1];
+        b.appendChild(l);
+        b.addEventListener('click', function () { openProductionView(v[0]); });
+        rail.appendChild(b);
+      });
+      return;
+    }
 
     var chevronSvg =
       '<svg class="rail-chevron" viewBox="0 0 12 12" aria-hidden="true">' +
@@ -3067,6 +3408,8 @@
   }
 
   function renderApp() {
+    if (floorMode()) enforceFloorView();
+    applyProductionHash();
     checkBackupBanner();
     checkGmailBanner();
     sweepStageRules();
@@ -3805,6 +4148,7 @@
       '<button type="button" class="ghost" id="btn-edit-views">Edit pipeline views</button></div>';
     var arrSum = StuffMigrate.arrSummary(state);
     html += arrHeadlineHtml(arrSum);
+    html += nextPhaseTileHtml();
 
     // Pipeline views: one dropdown card per view, cards listed inside.
     html += '<div class="pipeline-views">';
@@ -4808,7 +5152,7 @@
   }
 
   function todayItemsNow() {
-    return StuffMigrate.collectTodayItems(state, {
+    var items = StuffMigrate.collectTodayItems(state, {
       today: todayStr(),
       nowMs: Date.now(),
       cards: activeCards().filter(function (c) { return !isProjectCard(c); }),
@@ -4818,6 +5162,8 @@
       stageLabel: stageLabel,
       cardTitle: cardTitle
     });
+    // Missed production tasks count in Today too (overdue, or still not started after their scheduled day).
+    return items.concat(productionTodayInboxItems());
   }
 
   function todaySplit() {
@@ -4833,6 +5179,7 @@
   function renderToday() {
     var root = document.getElementById('today-root');
     if (!root) return;
+    sweepOrdersNow();
     var split = todaySplit();
     var tabs = [{ id: 'today', label: 'Today' }, { id: 'snoozed', label: 'Snoozed' }, { id: 'done', label: 'Done today' }];
     var html = '<div class="tasks-page today-page"><div class="tasks-page-head"><h2>Today</h2>' +
@@ -4845,6 +5192,24 @@
         ' <span class="rail-count' + (n ? '' : ' zero') + '">' + n + '</span></button>';
     });
     html += '</div></div>';
+    // Nightly reconcile (#149): the morning line, and Drift items to accept or reject.
+    var digest = state.settings && state.settings.reconcileDigest;
+    var drift = StuffMigrate.driftTasks(state);
+    if (activeTodayTab === 'today' && digest && digest.text) {
+      html += '<p class="board-note visible today-digest">Last night: ' + escapeHtml(digest.text) + '.</p>';
+    }
+    if (activeTodayTab === 'today' && drift.length) {
+      html += '<h3 class="today-drift-head">Drift <span class="rail-count">' + drift.length + '</span></h3><ul class="today-list today-drift">';
+      drift.forEach(function (t) {
+        var id = escapeHtml(t.id);
+        html += '<li class="today-item type-drift" data-drift-id="' + id + '"><div class="today-open static">' +
+          '<span class="today-type">' + escapeHtml((t.drift && t.drift.label) || 'Drift') + '</span>' +
+          '<span class="today-title">' + escapeHtml(String(t.title || '').replace(/^Drift: /, '')) + '</span></div>' +
+          '<div class="today-actions"><button type="button" data-drift-accept="' + id + '">' + (t.drift && t.drift.fix ? 'Accept' : 'OK') + '</button>' +
+          '<button type="button" class="ghost" data-drift-reject="' + id + '">Reject</button></div></li>';
+      });
+      html += '</ul>';
+    }
     var list = split[activeTodayTab] || [];
     if (!list.length) {
       html += '<p class="task-empty">' + (activeTodayTab === 'today' ? 'Nothing needs you right now.' : activeTodayTab === 'snoozed' ? 'Nothing snoozed.' : 'Nothing done yet today.') + '</p>';
@@ -4878,6 +5243,18 @@
       for (var i = 0; i < all.length; i++) if (all[i].key === key) return all[i];
       return null;
     }
+    function decideDrift(id, decision) {
+      var r = StuffMigrate.resolveDriftTask(state, id, decision, { by: currentUserEmail(), at: nowIso() });
+      if (!r.ok) { window.alert(r.error || 'Could not apply that.'); return; }
+      save();
+      renderApp();
+    }
+    root.querySelectorAll('[data-drift-accept]').forEach(function (b) {
+      b.addEventListener('click', function () { decideDrift(b.getAttribute('data-drift-accept'), 'accept'); });
+    });
+    root.querySelectorAll('[data-drift-reject]').forEach(function (b) {
+      b.addEventListener('click', function () { decideDrift(b.getAttribute('data-drift-reject'), 'reject'); });
+    });
     root.querySelectorAll('[data-today-tab]').forEach(function (b) {
       b.addEventListener('click', function () { activeTodayTab = b.getAttribute('data-today-tab'); renderToday(); });
     });
@@ -4896,6 +5273,7 @@
   }
 
   function todayOpenItem(it) {
+    if (it.kind === 'production') { openProductionView('today'); return; }
     if (it.kind === 'lead') { openDetail(it.id); return; }
     if (it.dealId && getDeal(it.dealId)) { openDetail(it.dealId); return; }
     setActiveTasks();
@@ -4912,6 +5290,8 @@
 
   // Tasks complete. Lead items ask for a new next step date first (Cancel changes nothing).
   function todayMarkDone(it) {
+    // Production tasks are finished on the Production Today cards, never from here.
+    if (it.kind === 'production') { openProductionView('today'); return; }
     if (it.kind === 'task') {
       var ref = resolveTaskRef(it.id);
       if (!ref) return;
@@ -4997,7 +5377,8 @@
     html += '</select></div>' +
       '<div class="field deal-field"><label for="task-deal">Deal / project (optional)</label>' +
       '<select id="task-deal">' + dealPickerOptions(null) + '</select></div>' +
-      '<button type="button" id="btn-add-task">Add task</button></div>';
+      '<button type="button" id="btn-add-task">Add task</button>' +
+      '<button type="button" class="ghost" id="btn-push-prod-task">Push to Production</button></div>';
 
     html += '<div class="task-filters">' +
       '<button type="button" class="chip' + (taskFilter === 'open' ? ' active' : '') +
@@ -5206,6 +5587,17 @@
 
     var addBtn = document.getElementById('btn-add-task');
     if (addBtn) addBtn.addEventListener('click', addManualTask);
+    var pushProdBtn = document.getElementById('btn-push-prod-task');
+    if (pushProdBtn) pushProdBtn.addEventListener('click', function () {
+      var dealEl = document.getElementById('task-deal');
+      var deal = dealEl && dealEl.value ? getDeal(dealEl.value) : null;
+      var pre = deal ? prodPrefillForDeal(deal) : { type: '3d_print' };
+      var titleEl = document.getElementById('task-title');
+      var dueEl = document.getElementById('task-due');
+      if (titleEl && titleEl.value.trim()) pre.title = titleEl.value.trim();
+      if (dueEl && dueEl.value) pre.dueDate = dueEl.value;
+      openPushToProduction(pre);
+    });
     var titleInput = document.getElementById('task-title');
     if (titleInput) {
       titleInput.addEventListener('keydown', function (e) {
@@ -6259,6 +6651,8 @@
     renderBoardNote();
     var crmSec = currentSection();
     var crm = isCrmBoard(crmSec);
+    startChatRooms();
+    updateFunnelChatButton();
     if (!crm) hideBoardViews();
     if (renderProductionViews()) { renderPipelineTotal(null); renderFollowupStrip(); return; }
     const board = document.getElementById('board');
@@ -6558,12 +6952,14 @@
     var chkOpen = (deal.checklist || []).filter(function (c) { return !c.done; }).length;
     if (chkOpen && !isProjectCard(deal)) badges += '<span class="badge badge-source" title="Checklist items not ticked yet">' + chkOpen + ' to tick</span>';
     if (isLostStage(deal.stage) && deal.lostReason) badges += '<span class="badge badge-lost">' + escapeHtml(StuffMigrate.lostReasonLabel(deal.lostReason.code)) + '</span>';
+    badges += nextPhaseChipHtml(deal);
     if (!isProjectCard(deal)) badges = replyWaitingChipHtml(deal) + staleChipHtml(deal) + badges;
     var metaInner = badges;
     if (dotLevel) {
       el.classList.add('card-has-dot');
       top += '<span class="card-dot card-dot-' + dotLevel + '" role="img" aria-label="' + escapeHtml(dotReasons.join('. ')) + '" title="' + escapeHtml(dotReasons.join('. ')) + '"></span>';
     }
+    if (!isProjectCard(deal)) top += chatDotHtml(deal);
     el.innerHTML = top +
       '<div class="card-title-row">' + thumb + '<div class="card-title">' + escapeHtml(cardTitle(deal)) + '</div></div>' +
       (sub ? '<div class="card-sub">' + escapeHtml(sub) + '</div>' : '') +
@@ -6949,7 +7345,11 @@
     return parts.join('');
   }
 
+  // SalesBot tab (issue #138): admins in cloud mode only.
+  function leadTabsNow() { return chatAvailable() ? LEAD_TABS.concat([['salesbot', 'SalesBot']]) : LEAD_TABS; }
+
   function setLeadTab(tab) {
+    if (tab === 'salesbot' && !chatAvailable()) tab = 'overview';
     leadTab = tab;
     var root = document.getElementById('detail-root');
     if (!root) return;
@@ -6962,6 +7362,7 @@
     root.querySelectorAll('[data-lead-panel]').forEach(function (p) {
       if (p.getAttribute('data-lead-panel') === tab) p.removeAttribute('hidden'); else p.setAttribute('hidden', '');
     });
+    if (tab === 'salesbot') mountLeadChat();
     if (tab === 'activity') {
       var deal = getDeal(activeDetailId);
       var det = root.querySelector('#d-comms-root details.rec-section');
@@ -7127,9 +7528,10 @@
       (isAdmin() ? '<button type="button" role="menuitem" class="danger-text" id="d-delete">Delete lead</button>' : '<span class="ls-menu-note">Delete is Admin only</span>') +
       '</div></div></div>';
     html += '<div class="ls-facts">' + leadSummaryFactsHtml(deal, core) + '</div>';
-    html += '<div class="lead-tabs" role="tablist" aria-label="Lead sections">' + LEAD_TABS.map(function (t) {
+    html += '<div class="lead-tabs" role="tablist" aria-label="Lead sections">' + leadTabsNow().map(function (t) {
       return '<button type="button" role="tab" data-lead-tab="' + t[0] + '" id="lt-' + t[0] + '" aria-controls="lp-' + t[0] + '">' + t[1] +
-        (t[0] === 'files' ? ' <span class="tab-count"></span>' : '') + '</button>';
+        (t[0] === 'files' ? ' <span class="tab-count"></span>' : '') +
+        (t[0] === 'salesbot' && chatRoomUnread('deal:' + deal.id) && leadTab !== 'salesbot' ? ' <span class="chat-tab-dot" aria-label="New reply"></span>' : '') + '</button>';
     }).join('') + '</div>';
     html += '</div>';
     if (deal.coverFileId) html += '<div id="d-cover-root"></div>';
@@ -7137,6 +7539,9 @@
     html += '<form id="detail-form">';
     // Overview.
     html += '<div class="lead-panel" data-lead-panel="overview" id="lp-overview" role="tabpanel" aria-labelledby="lt-overview">';
+    html += orderSectionHtml(deal);
+    html += costingPanelHtml(deal);
+    html += shippingPanelHtml(deal);
     html += '<div class="core-block" id="d-core"><div class="core-head"><span class="core-title">Core</span><span class="core-count" id="d-core-count"></span></div>';
     html += '<div class="row">' + coreField('company', 'd-company', 'Company', '<input type="text" id="d-company" required />') +
       coreField('stage', 'd-stage', 'Stage', '<select id="d-stage"></select>') + '</div>';
@@ -7165,6 +7570,7 @@
     var mtgCount = StuffMigrate.meetingNotesNewestFirst(deal).length;
     html += '<div id="d-meetings-root" class="rec-sections">' + (mtgCount ? '' : '<button type="button" class="add-row" id="d-add-meeting-row">+ Meeting notes</button>') + '</div>';
     if ((deal.checklist || []).length) html += '<div class="section-title">Checklist</div><div id="d-checklist-root" class="rec-sections"></div>';
+    html += '<div id="d-nextphase-root" class="np-root"></div>';
     html += '<div id="d-sections-root" class="rec-sections"></div>';
     html += '</div>';
     // Files.
@@ -7183,6 +7589,7 @@
     var labels = { designDfm: 'Design/DFM ($)', prototyping: 'Prototyping ($)', tooling: 'Tooling ($)', productionArr: 'Production ARR ($)', currentPo: 'Current PO ($)', partnerServices: 'Partner Services ($)' };
     var vals0 = migrateDealValues(deal);
     var estimate = StuffMigrate.isArrEstimated(deal);
+    if (chatAvailable()) html += '<div class="lead-panel" data-lead-panel="salesbot" id="lp-salesbot" role="tabpanel" aria-labelledby="lt-salesbot" hidden><div id="d-chat-root"></div></div>';
     html += '<div class="lead-panel" data-lead-panel="money" id="lp-money" role="tabpanel" aria-labelledby="lt-money" hidden>';
     html += '<div class="row values-grid">';
     VALUE_KEYS.filter(function (k) { return shownKeys.indexOf(k) !== -1; }).forEach(function (k) {
@@ -7199,6 +7606,14 @@
     html += '<div class="detail-actions lead-save-bar"><span class="spacer"></span><button type="submit" id="d-save">Save</button></div>';
     html += '</form>';
     root.innerHTML = html;
+    var orderBox = document.getElementById('d-orders');
+    if (orderBox) bindOrderRows(orderBox, function () { renderApp(); });
+    bindCostingPanel(root, function () { renderApp(); });
+    bindShippingLabels(root, function () { renderApp(); });
+    var detailForm = document.getElementById('detail-form');
+    if (detailForm) detailForm.insertAdjacentHTML('beforebegin', '<div class="push-prod-row"><button type="button" class="ghost" id="d-push-prod">Push to Production</button></div>');
+    var pushProd = document.getElementById('d-push-prod');
+    if (pushProd) pushProd.addEventListener('click', function () { openPushToProduction(prodPrefillForDeal(deal)); });
 
     if (deal.coverFileId) renderCoverHeader(document.getElementById('d-cover-root'), { ownerType: 'lead', owner: deal });
     var contactsRoot = document.getElementById('d-contacts-root');
@@ -7220,6 +7635,7 @@
     });
     else renderMeetingNotes(meetRoot, deal, 'lead');
     renderDealChecklist(document.getElementById('d-checklist-root'), deal);
+    renderNextPhases(document.getElementById('d-nextphase-root'), deal);
     renderRecordSections(document.getElementById('d-sections-root'), deal, 'lead', { skip: ['sophistication', 'timeline'] });
     renderCommunications(document.getElementById('d-comms-root'), deal);
     renderLeadHistory(document.getElementById('d-history-root'), deal);
@@ -7250,7 +7666,7 @@
       b.addEventListener('click', function () { setLeadTab(b.getAttribute('data-lead-tab')); });
       b.addEventListener('keydown', function (e) {
         if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-        var ids = LEAD_TABS.map(function (t) { return t[0]; });
+        var ids = leadTabsNow().map(function (t) { return t[0]; });
         var i = (ids.indexOf(leadTab) + (e.key === 'ArrowRight' ? 1 : ids.length - 1)) % ids.length;
         setLeadTab(ids[i]);
         root.querySelector('[data-lead-tab="' + ids[i] + '"]').focus();
@@ -7442,6 +7858,7 @@
     if (!isProj) html += '<div class="section-title">Communications</div><div id="d-comms-root" class="rec-sections"></div>';
     if (!isProj && (deal.checklist || []).length) html += '<div class="section-title">Checklist</div><div id="d-checklist-root" class="rec-sections"></div>';
     if (!isProj) html += '<div class="section-title">Meeting notes</div><div id="d-meetings-root" class="rec-sections"></div>';
+    html += '<div id="d-nextphase-root" class="np-root"></div>';
     if (!isProj) html += '<div id="d-sections-root" class="rec-sections"></div>';
     html += '<div class="section-title">Files</div>';
     html += '<div id="d-files-root"></div>';
@@ -7466,6 +7883,7 @@
     if (!isProj) renderCommunications(document.getElementById('d-comms-root'), deal);
     if (!isProj) renderDealChecklist(document.getElementById('d-checklist-root'), deal);
     if (!isProj) renderMeetingNotes(document.getElementById('d-meetings-root'), deal, 'lead');
+    renderNextPhases(document.getElementById('d-nextphase-root'), deal);
     if (!isProj) renderRecordSections(document.getElementById('d-sections-root'), deal, 'lead');
     var openCust = document.getElementById('d-open-customer');
     if (openCust) openCust.addEventListener('click', function () { setActiveCustomers(deal.customerId); });
@@ -7983,6 +8401,7 @@
     showConvertedLeads = !showConvertedLeads;
     renderApp();
   });
+  document.getElementById('btn-funnel-chat').addEventListener('click', openFunnelChat);
   document.getElementById('btn-edit-stages').addEventListener('click', function () {
     toggleStagesEditMode();
   });
@@ -8027,7 +8446,7 @@
   // v12: auth stub, change log, time machine, bot proposals, kill switch
   // =====================================================================
 
-  var auth = { provider: (window.MatrixCloud ? 'google' : 'stub'), signedIn: !window.MatrixCloud, user: { name: window.MatrixCloud ? '' : 'Demo Owner', email: window.MatrixCloud ? '' : 'you@example.com' }, role: 'admin' };
+  var auth = { provider: (window.MatrixCloud ? 'google' : 'stub'), signedIn: !window.MatrixCloud, user: { name: window.MatrixCloud ? '' : 'Owner', email: window.MatrixCloud ? '' : 'you@example.com' }, role: 'admin' };
 
   function loadAuth() {
     try {
@@ -8045,6 +8464,39 @@
   }
 
   function isAdmin() { return auth.role === 'admin'; }
+
+  // Team role (#156). 'admin' with legacy true is today's behavior: any signed-in person without a role set,
+  // and local (not signed in) use. production and viewer are the floor roles: they see Production Today,
+  // Week and Jobs from the derived copy, never the CRM. Rules enforce it; this hides the rest.
+  var teamRole = 'admin', teamLegacy = true;
+  function floorMode() { return window.StuffMigrate.isFloorRole(teamRole); }
+  function floorReadOnly() { return teamRole === 'viewer'; }
+  function floorProductionSection() { return (state && state.sections || []).find(function (s) { return s && s.cardKind === 'po-line'; }) || null; }
+  function setTeamRole(role, legacy) {
+    teamRole = role || 'admin';
+    teamLegacy = !!legacy;
+    auth.role = (teamRole === 'admin' || teamLegacy) ? 'admin' : 'user';
+    saveAuth();
+    if (document.body) {
+      document.body.classList.toggle('floor-mode', floorMode());
+      document.body.classList.toggle('floor-readonly', floorReadOnly());
+    }
+    if (floorMode()) {
+      try { if (!/^#\/production\//.test(location.hash || '')) location.hash = '#/production/today'; } catch (e) { /* ignore */ }
+    }
+  }
+  // Floor roles stay on the Production board (or their profile). Called from renderApp.
+  function enforceFloorView() {
+    var sec = floorProductionSection();
+    if (!sec || activeView === 'profile') return;
+    if (activeView === 'board' && activeBoardId === sec.id) return;
+    activeBoardId = sec.id;
+    activeArea = sec.area || 'operations';
+    activeView = 'board';
+    activeDetailId = null;
+    menuEditMode = false;
+    stagesEditMode = false;
+  }
 
   function currentUserName() { return (auth.user && auth.user.name) || 'user'; }
 
@@ -8817,7 +9269,7 @@
 
   function gmailCardHtml() {
     var html = '<section class="admin-card admin-wide" id="gmail-card"><h3>Gmail sync</h3>' +
-      '<p class="muted-note">Read only. Matrix reads owner@ and sales@ mail every 15 minutes and logs customer email on the matching lead. It never sends, drafts, changes or deletes mail, and keeps only a short snippet.</p>';
+      '<p class="muted-note">Read only. Matrix reads owner@ and info@ mail every 15 minutes and logs customer email on the matching lead. It never sends, drafts, changes or deletes mail, and keeps only a short snippet.</p>';
     if (!cloudReady()) return html + '<p class="muted-note">Sign in to the hosted Matrix to link Gmail.</p></section>';
     loadGmailPanel();
     var st = gmailState.status;
@@ -10748,7 +11200,8 @@
     var accounts = StuffMigrate.billingAccounts(state);
     var all = StuffMigrate.billingTotals(state.billingEntries || []);
     var html = '<div class="page-head"><h2>Billing accounts</h2><span class="spacer"></span>' +
-      '<button type="button" id="bill-add">Add charge</button></div>' +
+      (isAdmin() && window.MatrixCloud && window.MatrixCloud.access && window.MatrixCloud.access.bankSync ? '<button type="button" class="secondary" id="bill-bank-sync" title="Check Bank invoices and payments against Billing">Sync Bank</button> ' : '') +
+      '<button type="button" id="bill-add">Add charge</button></div><p class="muted-note" id="bill-bank-result" hidden></p>' + trueMarginCardHtml() + (floorMode() ? '' : shippingToBillCardHtml()) +
       '<p class="muted-note">Pass-through charges per customer, such as shipping labels, rush fees and surcharges, from unbilled to invoiced to paid.</p>' +
       '<div class="bill-totals"><span>Unbilled <strong>' + formatCents(all.unbilled) + '</strong></span>' +
       '<span>Invoiced, not paid <strong>' + formatCents(all.invoiced) + '</strong></span></div>';
@@ -10763,6 +11216,23 @@
     }
     root.innerHTML = html;
     root.querySelector('#bill-add').addEventListener('click', function () { openBillingChargeModal({}); });
+    bindShippingLabels(root, function () { renderBilling(); });
+    var bankBtn = root.querySelector('#bill-bank-sync');
+    if (bankBtn) bankBtn.addEventListener('click', function () {
+      var out = root.querySelector('#bill-bank-result');
+      function show(t) { out.hidden = false; out.textContent = t; }
+      function line(r) { var m = r.bank; return typeof m === 'string' ? 'Bank: ' + m : 'Bank: ' + m.fetched + ' invoices, ' + m.updated + ' updated, ' + m.created + ' new, ' + m.voided + ' voided, ' + m.unmatched + ' to review.'; }
+      bankBtn.disabled = true; show('Checking Bank...');
+      window.MatrixCloud.access.bankSync(false).then(function (r) {
+        bankBtn.disabled = false;
+        show('Preview. ' + line(r));
+        var m = r.bank;
+        if (typeof m === 'string' || !(m.updated + m.created + m.voided + m.unmatched)) return null;
+        if (!window.confirm(line(r) + '\n\nApply these changes to Billing?')) return null;
+        bankBtn.disabled = true; show('Applying...');
+        return window.MatrixCloud.access.bankSync(true).then(function (r2) { bankBtn.disabled = false; show('Applied. ' + line(r2)); });
+      }).catch(function (e) { bankBtn.disabled = false; show('Could not sync: ' + (e && e.message ? e.message : e)); });
+    });
     root.querySelectorAll('[data-bill-customer]').forEach(function (tr) {
       tr.addEventListener('click', function () { setActiveBilling(tr.getAttribute('data-bill-customer')); });
     });
@@ -11486,6 +11956,26 @@
 
     html += splitCardHtml();
 
+    // Bot events (issue #148): last event and the last 24 hours per bot, so a silent bot shows.
+    var evRows = StuffMigrate.eventBotRows(state, nowIso());
+    html += '<section class="admin-card"><h3>Bot events</h3>' + (evRows.length
+      ? '<table class="admin-table"><thead><tr><th>Bot</th><th>Last event</th><th>When (PT)</th><th>Last 24 hours</th></tr></thead><tbody>' +
+        evRows.map(function (r) {
+          var when = '';
+          try { when = new Date(r.lastAt).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch (e) { when = r.lastAt; }
+          var silent = !r.last24h;
+          return '<tr><td>' + escapeHtml(r.bot) + '</td><td>' + escapeHtml(r.lastType) + (r.lastDealId ? ' on ' + escapeHtml(r.lastDealId) : '') + '</td><td>' + escapeHtml(when) +
+            '</td><td>' + (silent ? '<span class="warn-note">0, silent</span>' : r.last24h) + '</td></tr>';
+        }).join('') + '</tbody></table>'
+      : '<p class="muted-note">No bot has sent an event yet.</p>') + '</section>';
+
+    // Orders (#150): create one order per customer PO. Dry run writes nothing; the real run takes a snapshot first.
+    html += '<section class="admin-card"><h3>Orders</h3><p class="muted-note">' + (state.orders || []).length + ' orders, ' + (state.customerPos || []).length + ' customer POs. ' +
+      (state.settings.ordersBackfillAt ? 'Backfill ran ' + escapeHtml(String(state.settings.ordersBackfillAt).slice(0, 10)) + '.' : 'Backfill has not run.') + '</p>' +
+      '<div class="admin-actions"><button type="button" class="ghost" id="adm-orders-dry">Dry run (report only)</button>' +
+      '<button type="button" class="secondary" id="adm-orders-apply">Create orders from POs</button></div><div id="adm-orders-report"></div></section>';
+    html += costingRatesCardHtml();
+
     html += '<section class="admin-card"><h3>Bot writes: ' + (botWritesFrozen() ? '<span class="warn-note">FROZEN</span>' : '<span class="ok-note">allowed as proposals</span>') + '</h3>';
     html += '<p class="muted-note">Bots propose through window.StuffCRM.proposeChange, or an approved bot signs in and uses Import enrichment (empty fields only; conflicts land here). The kill switch rejects new proposals and bot imports.</p>';
     html += '<div class="admin-actions"><button type="button" class="' + (botWritesFrozen() ? 'secondary' : 'danger') + '" id="adm-kill">' + (botWritesFrozen() ? 'Unfreeze bot writes' : 'Freeze bot writes (kill switch)') + '</button>' +
@@ -11614,6 +12104,29 @@
       save();
       renderAdmin();
     });
+    bindCostingRatesCard();
+    function ordersReport(rep) {
+      var el = document.getElementById('adm-orders-report');
+      if (!el) return;
+      el.innerHTML = '<p class="muted-note">' + (rep.skipped ? escapeHtml(rep.note) : (rep.dryRun ? 'Dry run: ' + rep.wouldCreate + ' orders would be created' : rep.created + ' orders created') +
+        ' from ' + rep.pos + ' POs (' + rep.alreadyHave + ' already have one).') + '</p>' + (rep.rows.length
+        ? '<table class="admin-table"><thead><tr><th>PO</th><th>Customer</th><th>Step</th><th>Deal</th></tr></thead><tbody>' + rep.rows.map(function (r) {
+          return '<tr><td>' + escapeHtml(r.poNumber || '?') + '</td><td>' + escapeHtml(customerNameFor({ customerId: r.customerId })) + '</td><td>' +
+            escapeHtml(StuffMigrate.ORDER_STEP_LABEL[r.step]) + '</td><td>' + escapeHtml(r.dealId || 'none') + '</td></tr>';
+        }).join('') + '</tbody></table>' : '');
+    }
+    document.getElementById('adm-orders-dry').addEventListener('click', function () {
+      if (!requireAdmin('run the orders backfill')) return;
+      ordersReport(StuffMigrate.backfillOrders(JSON.parse(JSON.stringify(state)), {}));
+    });
+    document.getElementById('adm-orders-apply').addEventListener('click', function () {
+      if (!requireAdmin('create orders')) return;
+      var dry = StuffMigrate.backfillOrders(JSON.parse(JSON.stringify(state)), {});
+      if (!window.confirm('Create ' + dry.wouldCreate + ' orders from customer POs? A snapshot is saved first. Nothing is deleted.')) return;
+      var rep = StuffMigrate.backfillOrders(state, { apply: true, by: 'orders-backfill', at: nowIso(), snapshot: function (label) { takeSnapshot(label); } });
+      if (rep.created) { logChange('migrate', 'orders', null, 'Orders backfill: ' + rep.created + ' orders created from POs', 'orders-backfill'); save(); }
+      ordersReport(rep);
+    });
     document.getElementById('adm-demo-proposal').addEventListener('click', function () {
       var d = state.deals[0];
       if (!d) return;
@@ -11735,9 +12248,9 @@
   // Project detail: own tasks plus tasks inherited from the source lead, with Move.
   function renderProjectTasks(root, proj) {
     if (!root) return;
-    var own = (state.tasks || []).filter(function (t) { return !t.done && (t.entityId === proj.id || t.dealId === proj.id); });
+    var own = (state.tasks || []).filter(function (t) { return t.kind !== 'production' && !t.done && (t.entityId === proj.id || t.dealId === proj.id); });
     var inherited = proj.leadId ? (state.tasks || []).filter(function (t) {
-      return !t.done && t.entityType === 'lead' && (t.entityId === proj.leadId || t.dealId === proj.leadId);
+      return t.kind !== 'production' && !t.done && t.entityType === 'lead' && (t.entityId === proj.leadId || t.dealId === proj.leadId);
     }) : [];
     var html = '';
     if (!own.length && !inherited.length) html += '<div class="contacts-empty">No open tasks. Add one from the Tasks area and pick this project.</div>';
@@ -12532,7 +13045,7 @@
     ['firstArticle.status', 'First article'], ['packaging.type', 'Packaging'], ['packaging.casePack', 'Case pack'],
     ['material', 'Material'], ['stage', 'Stage'], ['moldsRequired', 'Molds required'], ['annualQty', 'Annual qty'], ['targetShipDate', 'Target ship date'],
     ['values.designDfm', 'Design/DFM'], ['values.prototyping', 'Prototyping'], ['values.tooling', 'Tooling/Molds'],
-    ['values.partnerServices', 'Partner services'], ['values.productionArr', 'ARR']
+    ['values.partnerServices', 'SquidLaunch services'], ['values.productionArr', 'ARR']
   ];
 
   var activeSkuId = null;
@@ -12569,7 +13082,7 @@
     return (state.skus || []).find(function (x) { return x.id !== sku.id && x.customerId === sku.customerId && x.code && x.code.toLowerCase() === String(code || '').toLowerCase(); });
   }
 
-  // Next free code in the same series: DEMO-LID-001 gives DEMO-LID-002.
+  // Next free code in the same series: ACME-LID-001 gives ACME-LID-002.
   function nextCodeAfter(src) {
     var m = String(src.code || '').match(/^(.*?)(\d+)$/);
     if (!m) return suggestCodeFor(src.customerId, src.name);
@@ -13022,7 +13535,7 @@
   var SKU_MONEY_KEYS = StuffMigrate.SKU_VALUE_KEYS.slice();
   var MONEY_LABELS = {
     designDfm: 'Design/DFM', prototyping: 'Prototyping', tooling: 'Tooling/Molds',
-    partnerServices: 'Partner services', productionArr: 'ARR', currentPo: 'Current PO'
+    partnerServices: 'SquidLaunch services', productionArr: 'ARR', currentPo: 'Current PO'
   };
   var QUOTE_STATUS_LABELS = { draft: 'Draft', sent: 'Sent', accepted: 'Accepted', superseded: 'Superseded' };
 
@@ -13216,13 +13729,30 @@
     if (card.kind === 'sku') {
       if (kind === 'po-line') { showToast('Add a customer PO on the SKU to put it on Production.'); return false; }
       if (kind !== 'sku') { showToast('SKU jobs stay on Pre-Production and Operations boards.'); return false; }
-      var sku = card.sku, from = sku.stage;
-      if (from === stage) return false;
-      StuffMigrate.setSkuStage(state, sku, stage, t);
-      sku.updatedAt = t;
-      addSkuEvent(sku.id, 'stage', 'Stage: ' + (from ? stageLabel(from) : 'not on a board') + ' to ' + stageLabel(stage));
-      logChange('move', 'sku', sku.id, 'Stage ' + (from || '(none)') + ' to ' + stage);
-      save();
+      // Issue #148: change the SKU and save first; the SKU event and change log entry are written only
+      // once the save is confirmed. A failed save puts the SKU back and shows an error.
+      var prep = StuffMigrate.skuMovePrepare(state, card.sku, stage, t);
+      if (!prep.ok) { if (prep.error) showToast(prep.error); return false; }
+      var undo = prep.undo;
+      var saved;
+      try {
+        save();
+        saved = window.MatrixCloud && window.MatrixCloud.whenSaved ? window.MatrixCloud.whenSaved() : Promise.resolve({ local: true });
+        if (loadFailed) saved = Promise.reject(new Error('Saving is paused'));
+      } catch (e) { saved = Promise.reject(e); }
+      saved.then(function () {
+        StuffMigrate.skuMoveCommit(state, undo, {
+          by: currentUserName(), source: 'human',
+          text: 'Stage: ' + (undo.from ? stageLabel(undo.from) : 'not on a board') + ' to ' + stageLabel(stage)
+        });
+        save();
+      }, function (err) {
+        console.warn('SKU move not saved', err);
+        StuffMigrate.skuMoveRevert(state, undo);
+        try { save(); } catch (e) { /* the local copy is already back */ }
+        showToast('Could not save the move, so it was undone. Try again.');
+        renderApp();
+      });
       return true;
     }
     if (kind !== 'po-line') { showToast('PO lines stay on the Production board.'); return false; }
@@ -13447,7 +13977,7 @@
       '<div class="field"><label for="cq-rev">Revision</label><input type="text" id="cq-rev" value="' + escapeHtml(q ? q.revision : '') + '" /></div>' +
       '<div class="field"><label for="cq-status">Status</label><select id="cq-status">' + Object.keys(QUOTE_STATUS_LABELS).map(function (k) { return '<option value="' + k + '"' + ((q ? q.status : 'draft') === k ? ' selected' : '') + '>' + QUOTE_STATUS_LABELS[k] + '</option>'; }).join('') + '</select></div></div>' +
       '<div class="section-title">Lines</div><p class="muted-note">One line per SKU. Leave a field blank when the quote does not say; the SKU then shows it as not on the quote. Qty ladder: one tier per line, like 5000 @ 0.55.</p>' +
-      '<div class="table-wrap"><table class="kpi-table quote-lines"><thead><tr><th>Product</th><th>Molds</th><th>Tooling/Molds $</th><th>Design/DFM $</th><th>Prototyping $</th><th>Partner $</th><th>Unit price $</th><th>Annual qty</th><th>Qty ladder</th></tr></thead><tbody id="cq-lines">' +
+      '<div class="table-wrap"><table class="kpi-table quote-lines"><thead><tr><th>Product</th><th>Molds</th><th>Tooling/Molds $</th><th>Design/DFM $</th><th>Prototyping $</th><th>SquidLaunch $</th><th>Unit price $</th><th>Annual qty</th><th>Qty ladder</th></tr></thead><tbody id="cq-lines">' +
       ((q && q.lines.length ? q.lines : [{}]).map(quoteLineRowHtml).join('')) + '</tbody></table></div>' +
       '<button type="button" class="ghost" id="cq-add-line">+ Add line</button>' +
       '<div class="field"><label for="cq-notes">Notes</label><textarea id="cq-notes" rows="2">' + escapeHtml(q ? q.notes : '') + '</textarea></div>' +
@@ -13680,13 +14210,959 @@
   // existing board. Rules live in migrate-v12.js. The last view is kept per browser.
   // ---------------------------------------------------------------------
   var PROD_VIEW_KEY = 'matrix-crm-v12-production-view';
-  var PROD_VIEWS = [['active', 'Active'], ['pos', 'POs'], ['due', 'By due date'], ['board', 'Board']];
+  var PROD_VIEWS = [['active', 'Active'], ['today', 'Today'], ['week', 'Week'], ['schedule', 'Schedule'], ['pos', 'POs'], ['orders', 'Orders'], ['due', 'By due date'], ['board', 'Board']];
+
+  // Orders to cash (#150, ERP-5). A tracker per order: PO received to Closed, red past its limit.
+  function orderIsLate(o) {
+    if (!o || o.currentStep === 'closed') return false;
+    var due = o.slaDueAt && o.slaDueAt[o.currentStep] ? Date.parse(o.slaDueAt[o.currentStep]) : NaN;
+    return !isNaN(due) && due < Date.now();
+  }
+
+  function orderTrackerHtml(o) {
+    var steps = StuffMigrate.ORDER_STEPS, cur = steps.indexOf(o.currentStep), late = orderIsLate(o);
+    var part = o.partial || {};
+    return '<ol class="order-steps' + (late ? ' is-late' : '') + '" aria-label="Order steps">' + steps.map(function (s, i) {
+      var cls = i < cur || (i === cur && s === 'closed') ? 'done' : (i === cur ? 'current' : '');
+      var note = (s === 'shipped' && part.shipped) || (s === 'invoiced' && part.invoiced) || (s === 'paid' && part.paid) ? ' (partial)' : '';
+      var at = o.flow && o.flow[s] ? ' ' + String(o.flow[s].at || '').slice(0, 10) : '';
+      return '<li class="order-step ' + cls + (i === cur && late ? ' late' : '') + '" title="' + escapeHtml(StuffMigrate.ORDER_STEP_LABEL[s] + at + note) + '">' +
+        '<span class="order-dot"></span><span class="order-step-name">' + escapeHtml(StuffMigrate.ORDER_STEP_LABEL[s]) + (note ? '<em>' + note + '</em>' : '') + '</span></li>';
+    }).join('') + '</ol>';
+  }
+
+  function orderDueText(o) {
+    if (o.currentStep === 'closed') return 'Closed';
+    var due = o.slaDueAt && o.slaDueAt[o.currentStep];
+    if (!due) return '';
+    var days = Math.round((Date.parse(due) - Date.now()) / 86400000);
+    return orderIsLate(o) ? 'Past limit by ' + Math.max(1, -days) + (days === -1 || days === 0 ? ' day' : ' days') : 'Due in ' + Math.max(0, days) + (days === 1 ? ' day' : ' days');
+  }
+
+  function orderRowHtml(o) {
+    var po = StuffMigrate.orderPo(state, o);
+    var t = po ? StuffMigrate.orderTotals(o, po) : null;
+    var late = orderIsLate(o);
+    return '<div class="order-row' + (late ? ' is-late' : '') + (o.currentStep === 'closed' ? ' is-closed' : '') + '" data-order="' + escapeHtml(o.id) + '">' +
+      '<div class="order-head"><strong>' + escapeHtml(customerNameFor({ customerId: o.customerId })) + '</strong> <span class="muted-note">PO ' + escapeHtml(po ? po.poNumber : '?') + '</span>' +
+      (t && t.amount ? ' <span class="order-amount">' + formatMoney(t.amount) + (t.paid ? ' (' + formatMoney(t.paid) + ' paid)' : '') + '</span>' : '') +
+      '<span class="order-due' + (late ? ' late' : '') + '">' + escapeHtml(StuffMigrate.ORDER_STEP_LABEL[o.currentStep] + (orderDueText(o) && o.currentStep !== 'closed' ? ': ' + orderDueText(o) : '')) + '</span></div>' +
+      orderTrackerHtml(o) +
+      '<div class="order-actions">' + (o.dealId ? '<button type="button" class="link-btn" data-order-deal="' + escapeHtml(o.dealId) + '">Open deal</button>' : '') +
+      (po ? '<button type="button" class="link-btn" data-order-po="' + escapeHtml(po.id) + '">Open PO</button>' : '') +
+      '<button type="button" class="link-btn" data-push-prod-order="' + escapeHtml(o.id) + '">Push to Production</button>' +
+      (!floorMode() && !o.archived ? '<button type="button" class="link-btn" data-log-ship="' + escapeHtml(o.id) + '">Log shipment</button>' : '') +
+      (isAdmin() ? '<button type="button" class="link-btn" data-order-move="' + escapeHtml(o.id) + '">Move step (admin)</button>' : '') + '</div>' +
+      shipmentListHtml(o) + '</div>';
+  }
+
+  // Shipping log (#155, ERP-10): shipments under an order, with print and void. Logic lives in migrate-v12.js (tests/shipping-test.js).
+  function shipmentListHtml(o) {
+    if (floorMode()) return '';
+    var list = StuffMigrate.shipmentsForOrder(state, o.id);
+    if (!list.length) return '';
+    return '<ul class="ship-list">' + list.map(function (s) {
+      var qty = (s.lines || []).reduce(function (n, x) { return n + (Number(x.qty) || 0); }, 0);
+      return '<li class="ship-item' + (s.voided ? ' is-void' : '') + '"><strong>' + escapeHtml(s.packingListNo) + '</strong> ' +
+        escapeHtml(s.shipDate || '') + ', ' + qty + ' pcs, ' + escapeHtml(s.carrier || '') + (s.trackingNumber ? ' ' + escapeHtml(s.trackingNumber) : '') +
+        ' <span class="muted-note">' + escapeHtml(s.voided ? 'Void: ' + (s.voidReason || '') : StuffMigrate.SHIPMENT_STATUS_LABEL[s.status] || s.status) + '</span> ' +
+        '<button type="button" class="link-btn" data-print-pl="' + escapeHtml(s.id) + '">Print packing list</button>' +
+        (s.voided ? '' : '<button type="button" class="link-btn" data-void-ship="' + escapeHtml(s.id) + '">Void</button>') + '</li>';
+    }).join('') + '</ul>';
+  }
+
+  function printPackingList(shipmentId) {
+    var d = StuffMigrate.packingListData(state, shipmentId);
+    if (!d) { showToast('Shipment not found.'); return; }
+    var w = window.open('', '_blank');
+    if (!w) { showToast('Allow pop-ups to print the packing list.'); return; }
+    var logoUrl = new URL('logo.svg', window.location.href).href;
+    // The logo is embedded as a data URI so the print window needs no network or base URL.
+    var logoReady = fetch(logoUrl).then(function (r) { return r.ok ? r.text() : ''; }).then(function (svg) {
+      return svg ? 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svg))) : '';
+    }).catch(function () { return ''; });
+    var rows = d.lines.map(function (l) {
+      return '<tr><td>' + escapeHtml(l.lineNo) + '</td><td>' + escapeHtml(l.sku) + '</td><td>' + escapeHtml(l.description) + '</td><td class="n">' + escapeHtml(String(l.qty)) + '</td></tr>';
+    }).join('');
+    var total = d.lines.reduce(function (n, l) { return n + (Number(l.qty) || 0); }, 0);
+    function build(logo) { return '<!doctype html><html><head><meta charset="utf-8"><title>Packing list ' + escapeHtml(d.packingListNo) + '</title><style>' +
+      'body{font:14px/1.4 Arial,Helvetica,sans-serif;color:#0b1215;margin:32px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:3px solid #f05822;padding-bottom:12px}' +
+      'header img{height:54px}h1{font-size:22px;margin:0;text-align:right}h1 small{display:block;font-size:14px;color:#555;font-weight:400}.meta{display:flex;gap:32px;margin:20px 0}.meta div{flex:1}' +
+      '.meta h2{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#666;margin:0 0 4px}table{width:100%;border-collapse:collapse;margin-top:8px}' +
+      'th,td{border-bottom:1px solid #ccc;padding:6px 8px;text-align:left}th{background:#f4f4f4}.n{text-align:right}.void{color:#b00020;font-weight:700;margin-top:12px}tfoot td{font-weight:700;border-bottom:0}' +
+      '@media print{body{margin:12mm}}</style></head><body>' +
+      '<header>' + (logo ? '<img src="' + logo + '" alt="Example Molding Co." />' : '<span></span>') + '<h1>Packing list<small>' + escapeHtml(d.packingListNo) + '</small></h1></header>' +
+      (d.voided ? '<div class="void">VOID' + (d.voidReason ? ': ' + escapeHtml(d.voidReason) : '') + '</div>' : '') +
+      '<div class="meta"><div><h2>Ship to</h2>' + escapeHtml(d.customer) + '<br>' + escapeHtml(d.shipTo).replace(/\n/g, '<br>') + '</div>' +
+      '<div><h2>PO number</h2>' + escapeHtml(d.poNumber || '') + '<h2 style="margin-top:10px">Ship date</h2>' + escapeHtml(d.shipDate || '') + '</div>' +
+      '<div><h2>Carrier</h2>' + escapeHtml((d.carrier || '') + (d.service ? ', ' + d.service : '')) + '<h2 style="margin-top:10px">Tracking</h2>' + escapeHtml(d.trackingNumber || '') + '</div></div>' +
+      '<table><thead><tr><th>Line</th><th>SKU</th><th>Description</th><th class="n">Qty shipped</th></tr></thead><tbody>' + rows + '</tbody><tfoot><tr><td colspan="3">Total</td><td class="n">' + total + '</td></tr></tfoot></table>' +
+      '</body></html>'; }
+    logoReady.then(function (logo) {
+      w.document.open(); w.document.write(build(logo)); w.document.close();
+      setTimeout(function () { try { w.focus(); w.print(); } catch (e) { /* ignore */ } }, 400);
+    });
+  }
+
+  function openLogShipment(orderId, after) {
+    var o = (state.orders || []).find(function (x) { return x && x.id === orderId; });
+    if (!o) return;
+    var left = StuffMigrate.shipmentLinesLeft(state, o);
+    var unattached = o.customerId ? StuffMigrate.unattachedLabelsForCustomer(state, o.customerId) : [];
+    var html = '<div class="modal-title-row"><h2>Log shipment</h2></div><p class="muted-note">' + escapeHtml(StuffMigrate.orderLabel(state, o)) + '. A packing list number is added when you save.</p>' +
+      '<form id="ship-form" class="push-prod-form">' +
+      (left.length ? '<div class="field"><label>PO lines and qty to ship</label>' + left.map(function (l) {
+        var sku = (state.skus || []).find(function (k) { return k && k.id === l.skuId; });
+        return '<div class="row"><div class="field">' + escapeHtml('Line ' + (l.lineNo || '?') + (sku ? ' ' + (sku.code || sku.name || '') : '') + ' (' + l.left + ' left of ' + l.qty + ')') + '</div>' +
+          '<div class="field"><input type="number" min="0" max="' + l.left + '" step="1" value="' + (l.left && left.length === 1 ? l.left : '') + '" data-ship-line="' + escapeHtml(l.lineId) + '" aria-label="Qty line ' + escapeHtml(l.lineNo || '') + '"' + (l.left ? '' : ' disabled') + ' /></div></div>';
+      }).join('') + '</div>' : '<p class="muted-note">This order has no PO lines. The whole order counts as shipped.</p>') +
+      '<div class="row"><div class="field"><label for="sh-carrier">Carrier</label><input type="text" id="sh-carrier" list="sh-carrier-list" required value="USPS" /><datalist id="sh-carrier-list"><option>USPS</option><option>UPS</option><option>FedEx</option><option>DHL</option></datalist></div>' +
+      '<div class="field"><label for="sh-service">Service</label><input type="text" id="sh-service" placeholder="Ground Advantage" /></div></div>' +
+      '<div class="row"><div class="field"><label for="sh-track">Tracking number</label><input type="text" id="sh-track" /></div>' +
+      '<div class="field"><label for="sh-cost">Label cost ($)</label><input type="number" id="sh-cost" min="0" step="0.01" /></div></div>' +
+      '<div class="field"><label for="sh-date">Ship date</label><input type="date" id="sh-date" value="' + escapeHtml(ptToday()) + '" /></div>' +
+      (unattached.length ? '<div class="field"><label for="sh-label">Attach label (optional)</label><select id="sh-label"><option value="">No label</option>' + unattached.map(function (l) {
+        return '<option value="' + escapeHtml(l.id) + '">' + escapeHtml((l.shipDate || '') + ' ' + (l.recipientName || '') + ' ' + formatCents(l.cost)) + '</option>';
+      }).join('') + '</select></div>' : '') +
+      '<div class="modal-actions"><span class="spacer"></span><button type="button" class="ghost" data-job-cancel>Cancel</button><button type="submit">Save and print</button></div></form>';
+    var m = openJobModal(html, 'sm');
+    var lblSel = m.querySelector('#sh-label');
+    if (lblSel) lblSel.addEventListener('change', function () {
+      var lb = unattached.find(function (x) { return x.id === lblSel.value; }), cost = m.querySelector('#sh-cost');
+      if (lb && !cost.value) cost.value = lb.cost;
+    });
+    m.querySelector('#ship-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var lines = [];
+      m.querySelectorAll('[data-ship-line]').forEach(function (inp) { if (inp.value !== '' && Number(inp.value) !== 0) lines.push({ lineId: inp.getAttribute('data-ship-line'), qty: Number(inp.value) }); });
+      var res = StuffMigrate.addShipment(state, {
+        orderId: o.id, lines: lines, carrier: m.querySelector('#sh-carrier').value, service: m.querySelector('#sh-service').value,
+        trackingNumber: m.querySelector('#sh-track').value, labelCost: m.querySelector('#sh-cost').value, shipDate: m.querySelector('#sh-date').value
+      }, { by: currentUserEmail(), at: nowIso(), source: 'manual' });
+      if (res.error) { showToast(res.error); return; }
+      if (res.duplicate) { showToast('That tracking number is already logged as ' + res.duplicate.packingListNo + '.'); return; }
+      if (lblSel && lblSel.value) StuffMigrate.attachLabelToShipment(state, lblSel.value, res.shipment.id, { by: currentUserEmail(), at: nowIso(), source: 'manual' });
+      save();
+      closeJobModal();
+      showToast('Logged ' + res.shipment.packingListNo + '.');
+      if (after) after();
+      printPackingList(res.shipment.id);
+    });
+  }
+
+  function bindOrderRows(root, rerender) {
+    root.querySelectorAll('[data-order-deal]').forEach(function (b) { b.addEventListener('click', function () { openDetail(b.getAttribute('data-order-deal')); }); });
+    root.querySelectorAll('[data-order-po]').forEach(function (b) { b.addEventListener('click', function () { openPoModal({ poId: b.getAttribute('data-order-po') }); }); });
+    root.querySelectorAll('[data-push-prod-order]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var o = (state.orders || []).find(function (x) { return x.id === b.getAttribute('data-push-prod-order'); });
+        if (o) openPushToProduction(prodPrefillForOrder(o), rerender);
+      });
+    });
+    root.querySelectorAll('[data-log-ship]').forEach(function (b) { b.addEventListener('click', function () { openLogShipment(b.getAttribute('data-log-ship'), rerender); }); });
+    root.querySelectorAll('[data-print-pl]').forEach(function (b) { b.addEventListener('click', function () { printPackingList(b.getAttribute('data-print-pl')); }); });
+    root.querySelectorAll('[data-void-ship]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var reason = window.prompt('Void this shipment? Say why (kept with the number).', '');
+        if (!reason) return;
+        var res = StuffMigrate.voidShipment(state, b.getAttribute('data-void-ship'), { by: currentUserEmail(), at: nowIso(), reason: reason, source: 'manual' });
+        if (res.error) { showToast(res.error); return; }
+        save();
+        rerender();
+      });
+    });
+    root.querySelectorAll('[data-order-move]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        if (!requireAdmin('move an order step')) return;
+        var o = (state.orders || []).find(function (x) { return x.id === b.getAttribute('data-order-move'); });
+        if (!o) return;
+        var step = window.prompt('Move to which step? ' + StuffMigrate.ORDER_STEPS.join(', '), o.currentStep);
+        if (!step) return;
+        var reason = window.prompt('Why? (kept in the change log)', '');
+        if (!reason) { showToast('A reason is needed.'); return; }
+        try {
+          StuffMigrate.adminMoveOrder(state, o, step.trim(), { isAdmin: true, by: currentUserEmail(), reason: reason, at: nowIso() });
+          save();
+          rerender();
+        } catch (e) { showToast(e.message || 'Could not move the order.'); }
+      });
+    });
+  }
+
+  function renderOrdersView(root) {
+    var list = (state.orders || []).filter(function (o) { return o && !o.archived; }).slice().sort(function (a, b) {
+      var ca = a.currentStep === 'closed' ? 1 : 0, cb = b.currentStep === 'closed' ? 1 : 0;
+      if (ca !== cb) return ca - cb;
+      var la = orderIsLate(a) ? 0 : 1, lb = orderIsLate(b) ? 0 : 1;
+      return la - lb || String(a.slaDueAt && a.slaDueAt[a.currentStep] || '').localeCompare(String(b.slaDueAt && b.slaDueAt[b.currentStep] || ''));
+    });
+    var late = list.filter(orderIsLate).length;
+    root.innerHTML = '<div class="prod-view" id="prod-orders"><p class="muted-note">One row per customer PO, from PO received to paid. Steps move on their own when a bot reports the event. Red means past its limit.' +
+      (late ? ' <strong class="late">' + late + ' past limit.</strong>' : '') + '</p>' +
+      (list.length ? list.map(orderRowHtml).join('') : '<div class="file-empty">No orders yet. An admin can create them from existing POs in Admin tools.</div>') + '</div>';
+    bindOrderRows(root, function () { renderBoard(); });
+  }
+
+  // Order section on the deal page (beside the deal, never changing its stage).
+  function orderSectionHtml(deal) {
+    var list = (state.orders || []).filter(function (o) { return o && !o.archived && o.dealId === deal.id; });
+    if (!list.length) return '';
+    return '<div class="core-block order-section" id="d-orders"><div class="core-head"><span class="core-title">Order</span></div>' + list.map(orderRowHtml).join('') + '</div>';
+  }
+
+  var ordersSweepAt = 0;
+  // Makes the Today tasks for shipped-with-no-invoice and stuck steps. Saves only when it added something.
+  function sweepOrdersNow() {
+    if (Date.now() - ordersSweepAt < 60000) return;
+    ordersSweepAt = Date.now();
+    if (!state || !Array.isArray(state.orders) || !state.orders.length) return;
+    if (StuffMigrate.sweepOrderInvoiceTasks(state, { by: 'orders' }).length) save();
+  }
+
+  // ---------------------------------------------------------------------
+  // Shipping labels (#178, ERP-10 Phase 2). Pirate Ship labels land as shipping costs from Gmail; Shipping to bill shows what
+  // is not billed yet. Mark billed is a flag (free text ref, like the Bank invoice number), never an invoice. Logic and
+  // tests: migrate-v12.js, tests/shipping-labels-test.js. Labels are archived, never deleted.
+  // ---------------------------------------------------------------------
+  function labelWho(l) { return l.recipientName || (l.customerId ? customerNameFor({ customerId: l.customerId }) : 'Label'); }
+
+  function labelRowHtml(l, o) {
+    o = o || {};
+    var kind = l.kind === 'adjustment' ? ' <span class="muted-note">carrier adjustment</span>' : (l.labelCount > 1 ? ' <span class="muted-note">' + l.labelCount + ' labels</span>' : '');
+    var look = l.match === 'needs-look' ? ' <span class="badge lbl-look">Needs a customer</span>' : '';
+    var st = l.billed ? ' <span class="muted-note">Billed' + (l.billedRef ? ' ' + escapeHtml(l.billedRef) : '') + '</span>' : '';
+    return '<li class="lbl-item' + (l.billed ? ' is-billed' : '') + '" data-lbl="' + escapeHtml(l.id) + '"><span class="lbl-date">' + escapeHtml(l.shipDate || '') + '</span> ' +
+      '<strong>' + escapeHtml(o.noName ? '' : labelWho(l)) + '</strong>' + kind + look + ' <span class="lbl-cost">' + formatCents(l.cost) + '</span>' + st + ' ' +
+      (l.match === 'needs-look' || !l.customerId ? '<button type="button" class="link-btn" data-lbl-assign="' + escapeHtml(l.id) + '">Assign</button>' : '') +
+      (l.billed ? '<button type="button" class="link-btn" data-lbl-unbill="' + escapeHtml(l.id) + '">Not billed</button>' : '<button type="button" class="link-btn" data-lbl-bill="' + escapeHtml(l.id) + '">Mark billed</button>') +
+      '<button type="button" class="link-btn" data-lbl-archive="' + escapeHtml(l.id) + '">Archive</button></li>';
+  }
+
+  // The Shipping block on the deal page: its labels and Shipping to bill.
+  function shippingPanelHtml(deal) {
+    if (floorMode()) return '';
+    var list = StuffMigrate.shippingLabelsForDeal(state, deal.id);
+    var hasOrder = (state.orders || []).some(function (o) { return o && !o.archived && o.dealId === deal.id; });
+    if (!list.length && !hasOrder && !StuffMigrate.isClosedLead(deal)) return '';
+    var toBill = StuffMigrate.shippingToBillTotal(state, { dealId: deal.id });
+    return '<div class="core-block ship-cost-panel" id="d-shipcost" data-lbl-deal="' + escapeHtml(deal.id) + '"><div class="core-head"><span class="core-title">Shipping</span>' +
+      '<span class="cost-chip ' + (toBill > 0 ? 'cost-chip-bad' : 'cost-chip-ok') + '">Shipping to bill: ' + formatCents(toBill) + '</span></div>' +
+      (list.length ? '<ul class="lbl-list">' + list.map(function (l) { return labelRowHtml(l, { noName: false }); }).join('') + '</ul>' : '<p class="muted-note">No labels yet. Pirate Ship labels show up here by themselves.</p>') +
+      '<div class="lbl-actions"><button type="button" class="link-btn" data-lbl-add>Add label cost</button></div></div>';
+  }
+
+  // Shipping to bill card on Billing accounts: unbilled labels grouped by customer, with totals.
+  function shippingToBillCardHtml() {
+    var groups = StuffMigrate.shippingToBill(state);
+    var total = StuffMigrate.shippingToBillTotal(state);
+    var html = '<div class="core-block ship-bill-card" id="ship-to-bill"><div class="core-head"><span class="core-title">Shipping to bill</span>' +
+      '<span class="cost-chip ' + (total > 0 ? 'cost-chip-bad' : 'cost-chip-ok') + '">' + formatCents(total) + '</span><span class="spacer"></span>' +
+      '<button type="button" class="link-btn" data-lbl-add>Add label cost</button></div>';
+    if (!groups.length) return html + '<p class="muted-note">Every label is billed.</p></div>';
+    html += groups.map(function (g) {
+      return '<div class="lbl-group"><div class="lbl-group-head"><strong>' + escapeHtml(g.name) + '</strong> <span class="lbl-cost">' + formatCents(g.total) + '</span></div>' +
+        '<ul class="lbl-list">' + g.labels.map(function (l) { return labelRowHtml(l, { noName: !!g.customerId && l.recipientName === g.name }); }).join('') + '</ul></div>';
+    }).join('');
+    return html + '</div>';
+  }
+
+  function openAssignLabel(labelId, after) {
+    var l = (state.shippingLabels || []).find(function (x) { return x && x.id === labelId; });
+    if (!l) return;
+    var custs = (state.customers || []).filter(function (c) { return c && !c.archived; }).slice().sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); });
+    var html = '<div class="modal-title-row"><h2>Assign label</h2></div><p class="muted-note">' + escapeHtml(formatCents(l.cost) + ' for ' + (l.recipientName || 'unknown') + ', ' + (l.shipDate || '')) + '</p>' +
+      '<form id="lbl-assign-form" class="push-prod-form"><div class="field"><label for="la-cust">Customer</label><select id="la-cust" required><option value="">Pick a customer</option>' +
+      custs.map(function (c) { return '<option value="' + escapeHtml(c.id) + '"' + (c.id === l.customerId ? ' selected' : '') + '>' + escapeHtml(c.name) + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label for="la-order">Order (optional)</label><select id="la-order"><option value="">No order</option></select></div>' +
+      '<div class="modal-actions"><span class="spacer"></span><button type="button" class="ghost" data-job-cancel>Cancel</button><button type="submit">Assign</button></div></form>';
+    var m = openJobModal(html, 'sm');
+    var cs = m.querySelector('#la-cust'), os = m.querySelector('#la-order');
+    function fillOrders() {
+      var list = (state.orders || []).filter(function (o) { return o && !o.archived && o.customerId === cs.value; });
+      os.innerHTML = '<option value="">No order</option>' + list.map(function (o) { return '<option value="' + escapeHtml(o.id) + '">' + escapeHtml(StuffMigrate.orderLabel(state, o)) + '</option>'; }).join('');
+    }
+    cs.addEventListener('change', fillOrders); fillOrders();
+    m.querySelector('#lbl-assign-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var res = StuffMigrate.assignShippingLabel(state, labelId, { customerId: cs.value, orderId: os.value }, { by: currentUserEmail(), at: nowIso(), source: 'manual' });
+      if (res.error) { showToast(res.error); return; }
+      save(); closeJobModal(); if (after) after();
+    });
+  }
+
+  // Add label cost: a label bought somewhere else (source manual).
+  function openAddLabelCost(pre, after) {
+    pre = pre || {};
+    var custs = (state.customers || []).filter(function (c) { return c && !c.archived; }).slice().sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); });
+    var html = '<div class="modal-title-row"><h2>Add label cost</h2></div><p class="muted-note">For a label bought outside Pirate Ship. Labels from Pirate Ship are added by themselves.</p>' +
+      '<form id="lbl-add-form" class="push-prod-form"><div class="field"><label for="lc-cust">Customer</label><select id="lc-cust"><option value="">Pick later</option>' +
+      custs.map(function (c) { return '<option value="' + escapeHtml(c.id) + '"' + (c.id === pre.customerId ? ' selected' : '') + '>' + escapeHtml(c.name) + '</option>'; }).join('') + '</select></div>' +
+      '<div class="row"><div class="field"><label for="lc-cost">Cost ($)</label><input type="number" id="lc-cost" min="0" step="0.01" required /></div>' +
+      '<div class="field"><label for="lc-date">Date</label><input type="date" id="lc-date" value="' + escapeHtml(ptToday()) + '" /></div></div>' +
+      '<div class="field"><label for="lc-note">Who it was for (optional)</label><input type="text" id="lc-note" maxlength="120" /></div>' +
+      '<div class="modal-actions"><span class="spacer"></span><button type="button" class="ghost" data-job-cancel>Cancel</button><button type="submit">Add</button></div></form>';
+    var m = openJobModal(html, 'sm');
+    m.querySelector('#lbl-add-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var custId = m.querySelector('#lc-cust').value;
+      var keep = custId && custId === pre.customerId;
+      var res = StuffMigrate.addManualShippingLabel(state, { customerId: custId, cost: m.querySelector('#lc-cost').value, shipDate: m.querySelector('#lc-date').value,
+        recipientName: m.querySelector('#lc-note').value, orderId: keep ? pre.orderId || '' : '', dealId: keep ? pre.dealId || '' : '' }, { by: currentUserEmail(), at: nowIso(), source: 'manual' });
+      if (res.error) { showToast(res.error); return; }
+      save(); closeJobModal(); if (after) after();
+    });
+  }
+
+  function bindShippingLabels(root, rerender) {
+    function act(sel, fn) {
+      root.querySelectorAll(sel).forEach(function (b) { b.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); fn(b); }); });
+    }
+    function done(res) { if (res.error) { showToast(res.error); return; } save(); rerender(); }
+    var ctx = function () { return { by: currentUserEmail(), at: nowIso(), source: 'manual' }; };
+    act('[data-lbl-bill]', function (b) {
+      var ref = window.prompt('Billed on which invoice? (optional, for example the Bank invoice number)', '');
+      if (ref === null) return;
+      done(StuffMigrate.markShippingLabelBilled(state, b.getAttribute('data-lbl-bill'), Object.assign(ctx(), { billedRef: ref })));
+    });
+    act('[data-lbl-unbill]', function (b) { done(StuffMigrate.markShippingLabelBilled(state, b.getAttribute('data-lbl-unbill'), Object.assign(ctx(), { billed: false }))); });
+    act('[data-lbl-archive]', function (b) { if (window.confirm('Archive this label? It stays in the history.')) done(StuffMigrate.archiveShippingLabel(state, b.getAttribute('data-lbl-archive'), ctx())); });
+    act('[data-lbl-assign]', function (b) { openAssignLabel(b.getAttribute('data-lbl-assign'), rerender); });
+    act('[data-lbl-add]', function (b) {
+      var panel = b.closest('[data-lbl-deal]'), pre = {};
+      if (panel) {
+        var d = (state.deals || []).find(function (x) { return x.id === panel.getAttribute('data-lbl-deal'); });
+        var os = (state.orders || []).filter(function (o) { return o && !o.archived && o.dealId === (d && d.id); });
+        if (d && d.customerId) pre = { customerId: d.customerId, dealId: d.id, orderId: os.length === 1 ? os[0].id : '' };
+      }
+      openAddLabelCost(pre, rerender);
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Job costing (#153, ERP-8). Manual cost lines per order, margin vs the 7% net target. Logic and numbers live in
+  // migrate-v12.js (tests/costing-test.js). Never shown to the production role. Cost lines are archived, never deleted.
+  // ---------------------------------------------------------------------
+  var COST_LABEL = { material: 'Material', labor: 'Labor', machine: 'Machine', outside: 'Outside', freight: 'Freight' };
+  function costPct(p) { return p == null ? '' : (Math.round(p * 1000) / 10) + '%'; }
+
+  function costChipHtml(m) {
+    if (m.netPct == null) return '<span class="cost-chip cost-chip-none">Net margin unknown</span>';
+    var ok = !m.belowTarget;
+    return '<span class="cost-chip ' + (ok ? 'cost-chip-ok' : 'cost-chip-bad') + '">' + costPct(m.netPct) + ' net, ' + (ok ? 'on' : 'under') + ' ' + costPct(m.netTarget) + ' target</span>';
+  }
+
+  function costTile(label, value, extra) {
+    return '<div class="cost-tile' + (extra ? ' ' + extra : '') + '"><span>' + escapeHtml(label) + '</span><strong>' + value + '</strong></div>';
+  }
+
+  function costingPanelHtml(deal) {
+    if (floorMode()) return '';
+    var orders = (state.orders || []).filter(function (o) { return o && !o.archived && o.dealId === deal.id; });
+    var hasLines = (state.costEntries || []).some(function (e) { return e && !e.archived && e.dealId === deal.id; });
+    if (!orders.length && !hasLines && !StuffMigrate.isClosedLead(deal)) return '';
+    var jobId = orders.length === 1 ? orders[0].id : deal.id;
+    var m = StuffMigrate.computeJobMargin(state, jobId);
+    var cs = StuffMigrate.costSettings(state);
+    var rev = m.revenueBasis === 'billed' ? m.revenueBilled : m.revenueQuoted;
+    var html = '<div class="core-block cost-panel" id="d-costing" data-cost-job="' + escapeHtml(jobId) + '" data-cost-deal="' + escapeHtml(deal.id) + '">' +
+      '<div class="core-head"><span class="core-title">Costing</span>' + costChipHtml(m) + '</div>';
+    html += '<div class="cost-tiles">' +
+      costTile('Revenue' + (m.revenueBasis ? ' (' + m.revenueBasis + ')' : ''), rev == null ? '<em>none</em>' : formatMoney(rev)) +
+      costTile('Cost', m.costActual.total == null ? '<em>none logged</em>' : formatMoney(m.costActual.total)) +
+      costTile('Gross', m.grossMargin == null ? '<em>n/a</em>' : formatMoney(m.grossMargin) + ' <small>' + costPct(m.grossPct) + '</small>') +
+      costTile('Net', m.netMargin == null ? '<em>' + (cs.overheadPct == null ? 'Rate not set' : 'n/a') + '</em>' : formatMoney(m.netMargin) + ' <small>' + costPct(m.netPct) + '</small>', m.belowTarget ? 'is-bad' : (m.netPct != null ? 'is-ok' : '')) +
+      '</div>';
+    if (m.costQuoted != null) html += '<p class="muted-note">Quoted cost ' + formatMoney(m.costQuoted) + (m.costVariance != null ? ', actual is ' + formatMoney(Math.abs(m.costVariance)) + (m.costVariance > 0 ? ' over' : ' under') : '') + '.</p>';
+    if (m.missing.length) html += '<p class="muted-note cost-missing">Missing: ' + m.missing.map(escapeHtml).join('; ') + '.</p>';
+    html += '<div class="cost-add"><div class="cost-cats" role="group" aria-label="Category">' + StuffMigrate.COST_CATEGORIES.map(function (c, i) {
+      return '<button type="button" class="cost-cat' + (i === 0 ? ' active' : '') + '" data-cost-cat="' + c + '">' + COST_LABEL[c] + '</button>';
+    }).join('') + '</div>' +
+      '<div class="cost-fields"><input type="text" class="cost-desc" placeholder="What was it" aria-label="Description" maxlength="200" />' +
+      '<input type="number" class="cost-qty" placeholder="Qty" aria-label="Qty" min="0" step="any" />' +
+      '<select class="cost-unit" aria-label="Unit">' + StuffMigrate.COST_UNITS.map(function (u) { return '<option value="' + u + '">' + (u === '$' ? '$' : u) + '</option>'; }).join('') + '</select>' +
+      '<input type="number" class="cost-unitcost" placeholder="Unit cost" aria-label="Unit cost" min="0" step="any" />' +
+      '<input type="number" class="cost-amount" placeholder="Amount" aria-label="Amount" step="any" />' +
+      '<button type="button" class="secondary cost-add-btn">Add</button></div>' +
+      '<p class="muted-note cost-rate-note"></p></div>';
+    var list = (state.costEntries || []).filter(function (e) { return e && !e.archived && (m.orderIds.indexOf(e.orderId) !== -1 || (!e.orderId && e.dealId === deal.id)); })
+      .slice().sort(function (a, b) { return String(b.date).localeCompare(String(a.date)) || String(b.createdAt).localeCompare(String(a.createdAt)); });
+    if (list.length) {
+      html += '<table class="cost-list"><tbody>' + list.map(function (e) {
+        return '<tr><td>' + escapeHtml(COST_LABEL[e.category] || e.category) + '</td><td>' + escapeHtml(e.description) +
+          (e.qty != null && e.unit !== '$' ? ' <span class="muted-note">' + e.qty + ' ' + escapeHtml(e.unit) + (e.unitCost != null ? ' at ' + formatCents(e.unitCost) : '') + '</span>' : '') +
+          '</td><td class="num">' + formatCents(e.amount) + '</td><td class="muted-note">' + escapeHtml(e.date || '') + '</td>' +
+          '<td><button type="button" class="link-btn" data-cost-archive="' + escapeHtml(e.id) + '">Archive</button></td></tr>';
+      }).join('') + '</tbody></table>';
+    }
+    return html + '</div>';
+  }
+
+  function bindCostingPanel(root, rerender) {
+    var panel = root.querySelector('#d-costing');
+    if (!panel) return;
+    var jobId = panel.getAttribute('data-cost-job'), dealId = panel.getAttribute('data-cost-deal');
+    var cs = StuffMigrate.costSettings(state);
+    var cat = 'material', amountTouched = false;
+    var desc = panel.querySelector('.cost-desc'), qty = panel.querySelector('.cost-qty'), unit = panel.querySelector('.cost-unit');
+    var uc = panel.querySelector('.cost-unitcost'), amt = panel.querySelector('.cost-amount'), note = panel.querySelector('.cost-rate-note');
+    function applyCat() {
+      var hours = cat === 'labor' || cat === 'machine';
+      unit.value = hours ? 'hr' : '$';
+      var rate = cat === 'labor' ? cs.laborRateDefault : cat === 'machine' ? cs.machineRateDefault : null;
+      uc.value = hours && rate != null ? rate : '';
+      note.textContent = hours && rate == null ? 'Rate not set. Enter a unit cost or an amount.' : '';
+      recalc();
+    }
+    function recalc() {
+      if (amountTouched) return;
+      var q = parseFloat(qty.value), c = parseFloat(uc.value);
+      amt.value = isFinite(q) && isFinite(c) ? (Math.round(q * c * 100) / 100) : (unit.value === '$' && isFinite(q) && !uc.value ? q : '');
+    }
+    panel.querySelectorAll('[data-cost-cat]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        cat = b.getAttribute('data-cost-cat');
+        panel.querySelectorAll('[data-cost-cat]').forEach(function (x) { x.classList.toggle('active', x === b); });
+        amountTouched = false; applyCat();
+      });
+    });
+    [qty, uc, unit].forEach(function (el) { el.addEventListener('input', recalc); });
+    amt.addEventListener('input', function () { amountTouched = amt.value !== ''; if (!amountTouched) recalc(); });
+    function add() {
+      var res = StuffMigrate.addCostEntry(state, { orderId: jobId === dealId ? '' : jobId, dealId: dealId, category: cat, description: desc.value, qty: qty.value, unit: unit.value, unitCost: uc.value, amount: amt.value },
+        { by: currentUserEmail(), source: 'manual', at: nowIso() });
+      if (res.error) { showToast(res.error); return; }
+      save();
+      rerender();
+    }
+    panel.querySelector('.cost-add-btn').addEventListener('click', add);
+    [desc, qty, uc, amt].forEach(function (el) { el.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); add(); } }); });
+    panel.querySelectorAll('[data-cost-archive]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var reason = window.prompt('Archive this cost line? It is kept, just left out of the margin. Why?', '');
+        if (reason === null) return;
+        var res = StuffMigrate.archiveCostEntry(state, b.getAttribute('data-cost-archive'), { by: currentUserEmail(), source: 'manual', at: nowIso(), reason: reason });
+        if (res.error) { showToast(res.error); return; }
+        save();
+        rerender();
+      });
+    });
+    applyCat();
+  }
+
+  // Money screen card: this month and the last 90 days against the net target, jobs under it, jobs with no costs logged.
+  function trueMarginCardHtml() {
+    if (floorMode()) return '';
+    var p = StuffMigrate.computeMarginPeriods(state);
+    function block(label, r) {
+      var cls = r.netPct == null ? 'cost-none' : (r.belowTarget ? 'cost-bad' : 'cost-ok');
+      return '<div class="tm-block ' + cls + '"><span class="tm-label">' + label + '</span><strong class="tm-big">' + (r.netPct == null ? 'No data' : costPct(r.netPct)) + '</strong>' +
+        '<span class="tm-sub">' + (r.netMargin == null ? '' : formatMoney(r.netMargin) + ' net on ' + formatMoney(r.revenue) + '. ') + 'Target ' + costPct(r.netTarget) + '</span>' +
+        '<span class="tm-sub">' + r.jobs + ' job' + (r.jobs === 1 ? '' : 's') + '</span></div>';
+    }
+    var r90 = p.days90;
+    var html = '<section class="true-margin" id="true-margin"><div class="tm-head"><h3>True margin</h3><span class="muted-note">Net margin vs the ' + costPct(r90.netTarget) + ' target</span></div>' +
+      '<div class="tm-blocks">' + block('This month', p.month) + block('Last 90 days', r90) +
+      '<div class="tm-block ' + (r90.jobsUnderTarget ? 'cost-bad' : 'cost-ok') + '"><span class="tm-label">Jobs under ' + costPct(r90.netTarget) + '</span><strong class="tm-big">' + r90.jobsUnderTarget + '</strong><span class="tm-sub">last 90 days</span></div>' +
+      '<div class="tm-block ' + (r90.jobsNoCosts ? 'cost-warn' : 'cost-ok') + '"><span class="tm-label">Jobs with no costs logged</span><strong class="tm-big">' + r90.jobsNoCosts + '</strong><span class="tm-sub">last 90 days</span></div></div>';
+    if (r90.missing.indexOf('overheadPct not set') !== -1) html += '<p class="muted-note">Overhead rate not set. Net margin needs it. An admin sets it in Admin tools, Costing rates.</p>';
+    if (r90.worst.length) {
+      html += '<table class="kpi-table tm-worst"><thead><tr><th>Worst jobs, last 90 days</th><th class="num">Net</th><th class="num">Net %</th></tr></thead><tbody>' + r90.worst.map(function (w) {
+        return '<tr class="' + (w.belowTarget ? 'tm-row-bad' : '') + '"><td>' + escapeHtml(w.label) + '</td><td class="num">' + formatMoney(w.netMargin) + '</td><td class="num">' + costPct(w.netPct) + '</td></tr>';
+      }).join('') + '</tbody></table>';
+    }
+    return html + '</section>';
+  }
+
+  // Admin: the business rates. Blank means not set. Nothing is guessed.
+  function costingRatesCardHtml() {
+    var cs = StuffMigrate.costSettings(state);
+    function v(x) { return x == null ? '' : x; }
+    return '<section class="admin-card"><h3>Costing rates</h3><p class="muted-note">Leave a rate blank until it is known. Blank shows as "Rate not set" and nothing is guessed.</p>' +
+      '<div class="admin-actions"><label>Labor rate, $/hr <input type="number" id="adm-cost-labor" min="0" step="any" value="' + escapeHtml(String(v(cs.laborRateDefault))) + '" /></label> ' +
+      '<label>Machine rate, $/hr <input type="number" id="adm-cost-machine" min="0" step="any" value="' + escapeHtml(String(v(cs.machineRateDefault))) + '" /></label> ' +
+      '<label>Overhead, % of revenue <input type="number" id="adm-cost-overhead" min="0" step="any" value="' + escapeHtml(String(cs.overheadPct == null ? '' : Math.round(cs.overheadPct * 10000) / 100)) + '" /></label> ' +
+      '<button type="button" class="secondary" id="adm-cost-save">Save rates</button></div></section>';
+  }
+
+  function bindCostingRatesCard() {
+    var btn = document.getElementById('adm-cost-save');
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      if (!requireAdmin('change costing rates')) return;
+      function read(id, scale) { var s = document.getElementById(id).value.trim(); if (s === '') return null; var n = Number(s); return isFinite(n) && n >= 0 ? n / scale : undefined; }
+      var vals = { laborRateDefault: read('adm-cost-labor', 1), machineRateDefault: read('adm-cost-machine', 1), overheadPct: read('adm-cost-overhead', 100) };
+      if (Object.keys(vals).some(function (k) { return vals[k] === undefined; })) { showToast('Rates must be numbers, 0 or more.'); return; }
+      var c = StuffMigrate.ensureCostSettings(state);
+      var changed = [];
+      Object.keys(vals).forEach(function (k) { if (c[k] !== vals[k]) { changed.push(k + ' ' + (c[k] == null ? 'not set' : c[k]) + ' to ' + (vals[k] == null ? 'not set' : vals[k])); c[k] = vals[k]; } });
+      if (!changed.length) { showToast('No change.'); return; }
+      logChange('update', 'settings', 'costing', 'Costing rates: ' + changed.join('; '), 'human');
+      save();
+      showToast('Rates saved.');
+    });
+  }
+  // ---------------------------------------------------------------------
+  // Production tasks (#139): Push to Production, the Production Today view and the Week view.
+  // Logic lives in migrate-v12.js (tests/production-tasks-test.js). Days are America/Los_Angeles.
+  // ---------------------------------------------------------------------
+  function ptToday() {
+    try { return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' }); } catch (e) { return todayStr(); }
+  }
+  function prodTaskList() { return (state.tasks || []).filter(StuffMigrate.isProductionTask); }
+  function prodOpts(extra) { return Object.assign({ by: currentUserEmail(), at: nowIso() }, extra || {}); }
+  function prodDayLabel(ymd) {
+    var d = new Date(ymd + 'T12:00:00Z');
+    return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+  }
+
+  function prodPrefillForDeal(deal) {
+    var cust = customerNameFor(deal) || '';
+    var title = cardTitle(deal) || '';
+    return {
+      title: cust && title && cust !== title ? cust + ': ' + title : (title || cust), customer: cust, part: '', jobRef: deal.id,
+      dealId: deal.id, entityType: isProjectCard(deal) ? 'project' : 'lead', type: '3d_print'
+    };
+  }
+
+  function prodPrefillForOrder(o) {
+    var po = StuffMigrate.orderPo(state, o);
+    var cust = customerNameFor({ customerId: o.customerId }) || '';
+    var line = po && Array.isArray(po.lines) && po.lines[0] ? po.lines[0] : null;
+    return {
+      title: (cust ? cust + ' ' : '') + 'PO ' + (po ? po.poNumber : o.id), customer: cust, jobRef: o.id, dealId: o.dealId || null, entityType: 'lead',
+      part: line ? (line.skuCode || line.description || '') : '', qty: line && line.qty ? line.qty : '', type: '3d_print'
+    };
+  }
+
+  function openPushToProduction(pre, after) {
+    pre = pre || {};
+    var names = ['Production team'];
+    prodTaskList().forEach(function (t) { if (t.assignee && names.indexOf(t.assignee) === -1) names.push(t.assignee); });
+    var html = '<div class="modal-title-row"><h2>Push to Production</h2></div>' +
+      (pre.customer ? '<p class="muted-note">' + escapeHtml(pre.customer) + '</p>' : '') +
+      '<form id="push-prod-form" class="push-prod-form">' +
+      '<div class="field"><label for="pp-title">What needs doing</label><input type="text" id="pp-title" required value="' + escapeHtml(pre.title || '') + '" /></div>' +
+      '<div class="row"><div class="field"><label for="pp-type">Type</label><select id="pp-type">' +
+      StuffMigrate.PRODUCTION_TYPES.map(function (k) { return '<option value="' + k + '"' + (k === (pre.type || '3d_print') ? ' selected' : '') + '>' + escapeHtml(StuffMigrate.PRODUCTION_TYPE_LABEL[k]) + '</option>'; }).join('') +
+      '</select></div><div class="field"><label for="pp-assignee">Who</label><input type="text" id="pp-assignee" list="pp-assignee-list" value="Production team" />' +
+      '<datalist id="pp-assignee-list">' + names.map(function (n) { return '<option value="' + escapeHtml(n) + '"></option>'; }).join('') + '</datalist></div></div>' +
+      '<div class="row"><div class="field"><label for="pp-qty">Qty</label><input type="number" id="pp-qty" min="0" step="1" value="' + escapeHtml(pre.qty == null ? '' : String(pre.qty)) + '" /></div>' +
+      '<div class="field"><label for="pp-part">Part</label><input type="text" id="pp-part" value="' + escapeHtml(pre.part || '') + '" /></div></div>' +
+      '<div class="row"><div class="field"><label for="pp-sched">Do on</label><input type="date" id="pp-sched" value="' + escapeHtml(pre.scheduledDate || ptToday()) + '" /></div>' +
+      '<div class="field"><label for="pp-due">Due</label><input type="date" id="pp-due" value="' + escapeHtml(pre.dueDate || pre.scheduledDate || ptToday()) + '" /></div></div>' +
+      '<div class="field"><label><input type="checkbox" id="pp-high" /> High priority</label></div>' +
+      '<div class="field"><label for="pp-notes">Notes</label><textarea id="pp-notes" rows="2"></textarea></div>' +
+      '<div class="modal-actions"><span class="spacer"></span><button type="button" class="ghost" data-job-cancel>Cancel</button><button type="submit">Push</button></div></form>';
+    var m = openJobModal(html, 'sm');
+    m.querySelector('#push-prod-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      try {
+        StuffMigrate.newProductionTask(state, {
+          title: m.querySelector('#pp-title').value, type: m.querySelector('#pp-type').value, assignee: m.querySelector('#pp-assignee').value,
+          qty: m.querySelector('#pp-qty').value, part: m.querySelector('#pp-part').value, scheduledDate: m.querySelector('#pp-sched').value,
+          dueDate: m.querySelector('#pp-due').value, priority: m.querySelector('#pp-high').checked ? 'high' : 'normal',
+          notes: m.querySelector('#pp-notes').value, jobRef: pre.jobRef, customer: pre.customer, dealId: pre.dealId, entityType: pre.entityType
+        }, prodOpts());
+      } catch (err) { showToast(err.message || 'Could not push.'); return; }
+      save();
+      closeJobModal();
+      showToast('Pushed to Production.');
+      if (after) after(); else renderApp();
+    });
+  }
+
+  function openProductionView(view) {
+    var sec = (state.sections || []).find(function (s) { return s && s.cardKind === 'po-line'; });
+    if (!sec) { showToast('There is no Production board.'); return; }
+    try { localStorage.setItem(PROD_VIEW_KEY, view); } catch (e) { /* ignore */ }
+    setActiveBoard(sec.id);
+  }
+
+  // Direct links: #/production/today and #/production/week. Applied once per load and on hash changes.
+  var prodHashApplied = '';
+  function applyProductionHash() {
+    var m = /^#\/production\/(today|week|schedule)\/?$/.exec(window.location.hash || '');
+    if (!m || prodHashApplied === window.location.hash || !state) return;
+    prodHashApplied = window.location.hash;
+    openProductionView(m[1]);
+  }
+  window.addEventListener('hashchange', function () { prodHashApplied = ''; if (state) applyProductionHash(); });
+
+  function prodDueText(t, today) {
+    if (!t.dueDate) return '';
+    if (t.dueDate < today && t.status !== 'done') {
+      var n = Math.round((Date.parse(today + 'T00:00:00Z') - Date.parse(t.dueDate + 'T00:00:00Z')) / 86400000);
+      return n === 1 ? 'Due yesterday' : 'Due ' + n + ' days ago';
+    }
+    return t.dueDate === today ? 'Due today' : 'Due ' + prodDayLabel(t.dueDate);
+  }
+
+  function prodCardHtml(t, today, overdue) {
+    var st = t.status || 'todo';
+    var meta = [t.qty != null ? Number(t.qty).toLocaleString('en-US') + ' x' : '', t.part || '', t.customer || ''].filter(Boolean).join(' ');
+    var acts = '';
+    if (st === 'todo') acts = '<button type="button" class="prod-btn start" data-prod-act="start">Start</button><button type="button" class="prod-btn done" data-prod-act="done">Done</button><button type="button" class="prod-btn block" data-prod-act="block">Blocked</button>';
+    else if (st === 'doing') acts = '<button type="button" class="prod-btn done" data-prod-act="done">Done</button><button type="button" class="prod-btn block" data-prod-act="block">Blocked</button>';
+    else if (st === 'blocked') acts = '<button type="button" class="prod-btn start" data-prod-act="start">Start</button><button type="button" class="prod-btn done" data-prod-act="done">Done</button>';
+    else acts = '<button type="button" class="prod-btn ghost" data-prod-act="reopen">Undo</button>';
+    return '<div class="prod-card status-' + st + (overdue ? ' is-overdue' : '') + (t.priority === 'high' ? ' prio-high' : '') + '" data-prod-id="' + escapeHtml(t.id) + '">' +
+      '<div class="prod-card-top"><span class="prod-type">' + escapeHtml(StuffMigrate.PRODUCTION_TYPE_LABEL[t.type] || 'Other') + '</span>' +
+      (t.priority === 'high' ? '<span class="prod-high">High</span>' : '') +
+      '<span class="prod-due">' + escapeHtml(prodDueText(t, today)) + '</span></div>' +
+      '<div class="prod-card-title">' + escapeHtml(t.title) + '</div>' +
+      (meta ? '<div class="prod-card-meta">' + escapeHtml(meta) + '</div>' : '') +
+      (t.notes ? '<div class="prod-card-notes">' + escapeHtml(t.notes) + '</div>' : '') +
+      (st === 'blocked' ? '<div class="prod-card-blocked">Blocked: ' + escapeHtml(t.blockedReason || '') + '</div>' : '') +
+      (st === 'doing' ? '<div class="prod-card-state">In progress</div>' : '') +
+      (st === 'done' ? '<div class="prod-card-state">Done</div>' : '') +
+      '<div class="prod-card-actions">' + acts + '</div></div>';
+  }
+
+  function prodSetStatus(id, status, reason) {
+    if (floorReadOnly()) { showToast('View only.'); return; }
+    var t = prodTaskList().find(function (x) { return x.id === id; });
+    if (!t) return;
+    try { StuffMigrate.setProductionStatus(state, t, status, prodOpts({ reason: reason })); } catch (e) { showToast(e.message || 'Could not change it.'); return; }
+    save();
+    renderApp();
+  }
+
+  function openProdBlockedModal(id) {
+    var m = openJobModal('<div class="modal-title-row"><h2>Blocked</h2></div><form id="prod-block-form"><div class="field"><label for="pb-reason">Why? One line.</label>' +
+      '<input type="text" id="pb-reason" required maxlength="140" /></div><div class="modal-actions"><span class="spacer"></span><button type="button" class="ghost" data-job-cancel>Cancel</button><button type="submit">Blocked</button></div></form>', 'sm');
+    m.querySelector('#prod-block-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var reason = m.querySelector('#pb-reason').value.trim();
+      if (!reason) { showToast('Say why it is blocked.'); return; }
+      closeJobModal();
+      prodSetStatus(id, 'blocked', reason);
+    });
+  }
+
+  function bindProdCards(root) {
+    root.querySelectorAll('.prod-card [data-prod-act]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var id = b.closest('.prod-card').getAttribute('data-prod-id');
+        var act = b.getAttribute('data-prod-act');
+        if (act === 'block') openProdBlockedModal(id);
+        else prodSetStatus(id, act === 'start' ? 'doing' : act === 'done' ? 'done' : 'todo');
+      });
+    });
+    root.querySelectorAll('[data-prod-push]').forEach(function (b) { b.addEventListener('click', function () { openPushToProduction({ type: '3d_print' }); }); });
+  }
+
+  function renderProdTodayView(root) {
+    var v = StuffMigrate.productionTodayView(prodTaskList(), ptToday());
+    var flags = StuffMigrate.productionTaskFlags(prodTaskList(), ptToday());
+    var html = '<div class="prod-view prod-today" id="prod-today"><div class="prod-head"><h2>Production today</h2>' +
+      '<span class="muted-note">' + escapeHtml(prodDayLabel(v.today)) + '</span><span class="spacer"></span>' +
+      '<button type="button" data-prod-push>Push to Production</button></div>';
+    if (v.overdue.length) {
+      html += '<div class="prod-section overdue"><h3>Overdue <span class="rail-count">' + v.overdue.length + '</span></h3><div class="prod-cards">' +
+        v.overdue.map(function (t) { return prodCardHtml(t, v.today, true); }).join('') + '</div></div>';
+    }
+    if (flags.notStarted.length) {
+      var ns = flags.notStarted.filter(function (t) { return v.overdue.indexOf(t) === -1; }).length;
+      if (ns) html += '<p class="prod-flag-note">' + ns + (ns === 1 ? ' task was' : ' tasks were') + ' scheduled earlier and not started.</p>';
+    }
+    v.groups.forEach(function (g) {
+      html += '<div class="prod-section"><h3>' + escapeHtml(g.assignee) + ' <span class="rail-count">' + g.tasks.length + '</span></h3><div class="prod-cards">' +
+        g.tasks.map(function (t) { return prodCardHtml(t, v.today, false); }).join('') + '</div></div>';
+    });
+    if (!v.overdue.length && !v.groups.length) html += '<p class="prod-empty">Nothing for production today.</p>';
+    root.innerHTML = html + '</div>';
+    bindProdCards(root);
+  }
+
+  var prodWeekStart = '';
+  var prodDragId = null;
+  function renderProdWeekView(root) {
+    var start = prodWeekStart || StuffMigrate.productionWeekStart(ptToday());
+    var days = StuffMigrate.productionWeek(prodTaskList(), start);
+    var today = ptToday();
+    var html = '<div class="prod-view prod-week" id="prod-week"><div class="prod-head"><h2>Week of ' + escapeHtml(prodDayLabel(start)) + '</h2><span class="spacer"></span>' +
+      '<button type="button" class="ghost" data-prod-week="-7">Back</button><button type="button" class="ghost" data-prod-week="0">This week</button>' +
+      '<button type="button" class="ghost" data-prod-week="7">Next</button><button type="button" data-prod-push>Push to Production</button></div><div class="prod-week-grid">';
+    days.forEach(function (d) {
+      html += '<div class="prod-day' + (d.date === today ? ' is-today' : '') + '" data-prod-day="' + d.date + '"><div class="prod-day-head">' + escapeHtml(prodDayLabel(d.date)) + '</div>';
+      d.tasks.forEach(function (t) {
+        var st = t.status || 'todo';
+        html += '<div class="prod-mini status-' + st + (t.priority === 'high' ? ' prio-high' : '') + (t.dueDate < today && st !== 'done' ? ' is-overdue' : '') + '" draggable="true" data-prod-id="' + escapeHtml(t.id) + '">' +
+          '<div class="prod-mini-title">' + escapeHtml(t.title) + '</div>' +
+          '<div class="prod-mini-meta">' + escapeHtml([StuffMigrate.PRODUCTION_TYPE_LABEL[t.type] || '', t.assignee || '', StuffMigrate.PRODUCTION_STATUS_LABEL[st]].filter(Boolean).join(' / ')) + '</div>' +
+          '<label class="prod-move">Move to <select data-prod-move>' + days.map(function (o) {
+            return '<option value="' + o.date + '"' + (o.date === d.date ? ' selected' : '') + '>' + escapeHtml(prodDayLabel(o.date)) + '</option>';
+          }).join('') + '</select></label></div>';
+      });
+      html += '</div>';
+    });
+    root.innerHTML = html + '</div></div>';
+    function move(id, day) {
+      if (floorReadOnly()) { showToast('View only.'); return; }
+      var t = prodTaskList().find(function (x) { return x.id === id; });
+      if (!t) return;
+      try { StuffMigrate.moveProductionTask(state, t, day, prodOpts()); } catch (e) { showToast(e.message || 'Could not move it.'); return; }
+      save();
+      renderApp();
+    }
+    root.querySelectorAll('[data-prod-week]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var n = Number(b.getAttribute('data-prod-week'));
+        prodWeekStart = n === 0 ? '' : addDaysYmd(start, n);
+        renderApp();
+      });
+    });
+    root.querySelectorAll('[data-prod-move]').forEach(function (s) {
+      s.addEventListener('change', function () { move(s.closest('.prod-mini').getAttribute('data-prod-id'), s.value); });
+    });
+    root.querySelectorAll('.prod-mini').forEach(function (c) {
+      c.addEventListener('dragstart', function (e) { prodDragId = c.getAttribute('data-prod-id'); try { e.dataTransfer.setData('text/plain', prodDragId); e.dataTransfer.effectAllowed = 'move'; } catch (err) { /* ignore */ } });
+      c.addEventListener('dragend', function () { prodDragId = null; });
+    });
+    root.querySelectorAll('.prod-day').forEach(function (col) {
+      col.addEventListener('dragover', function (e) { if (prodDragId) { e.preventDefault(); col.classList.add('drop'); } });
+      col.addEventListener('dragleave', function () { col.classList.remove('drop'); });
+      col.addEventListener('drop', function (e) {
+        e.preventDefault();
+        col.classList.remove('drop');
+        var id = prodDragId; prodDragId = null;
+        if (id) move(id, col.getAttribute('data-prod-day'));
+      });
+    });
+    bindProdCards(root);
+  }
+
+  // ---------------------------------------------------------------------
+  // Production scheduling (#151, ERP-6): the Schedule view. Machines as rows, the next 7 days as columns, a
+  // capacity line per machine. Tap a day to add a slot, tap a slot to edit it. Admins create, move and cancel
+  // slots; production and staff mark them running or done; viewers only look. All rules live in
+  // migrate-v12.js (tests/scheduling-test.js). Times are America/Los_Angeles.
+  // ---------------------------------------------------------------------
+  var schedWeekStart = '';
+  function schedRole() { return isAdmin() ? 'admin' : teamRole; }
+  function schedCan(cap) { return StuffMigrate.roleCan(schedRole(), cap); }
+  function schedOpts() { return prodOpts({ role: schedRole() }); }
+  function schedHours(n) { n = Math.round(n * 10) / 10; return String(n); }
+  function schedSlotTime(s) {
+    var sameDay = StuffMigrate.ptDay(s.start) === StuffMigrate.ptDay(new Date(Date.parse(s.end) - 1).toISOString());
+    return sameDay ? StuffMigrate.ptClock(s.start) + ' to ' + StuffMigrate.ptClock(s.end) : StuffMigrate.ptStamp(s.start) + ' to ' + StuffMigrate.ptStamp(s.end);
+  }
+
+  function schedSlotChipHtml(s) {
+    var label = StuffMigrate.SLOT_STATUS_LABEL[s.status] || s.status;
+    return '<button type="button" class="sched-slot status-' + escapeHtml(s.status) + '" data-sched-slot="' + escapeHtml(s.id) + '">' +
+      '<span class="sched-slot-time">' + escapeHtml(schedSlotTime(s)) + '</span>' +
+      (s.label ? '<span class="sched-slot-label">' + escapeHtml(s.label) + '</span>' : '') +
+      '<span class="sched-slot-state">' + escapeHtml(label) + (s.plannedQty != null ? ' / ' + escapeHtml(Number(s.plannedQty).toLocaleString('en-US')) + ' pcs' : '') + '</span></button>';
+  }
+
+  function renderScheduleView(root) {
+    var today = ptToday();
+    var start = schedWeekStart || today;
+    var w = StuffMigrate.scheduleWeek(state, start);
+    var capBy = {};
+    StuffMigrate.weekCapacity(state, start).forEach(function (c) { capBy[c.machineId] = c; });
+    var canEdit = schedCan('schedule');
+    var html = '<div class="prod-view sched-view" id="sched-view"><div class="prod-head"><h2>Schedule</h2>' +
+      '<span class="muted-note">' + escapeHtml(prodDayLabel(w.dates[0]) + ' to ' + prodDayLabel(w.dates[6])) + '</span><span class="spacer"></span>' +
+      '<button type="button" class="ghost" data-sched-week="-7">Back</button><button type="button" class="ghost" data-sched-week="0">Today</button>' +
+      '<button type="button" class="ghost" data-sched-week="7">Next</button>' +
+      (canEdit ? '<button type="button" data-sched-machine="">Add machine</button>' : '') + '</div>';
+    if (!w.rows.length) html += '<p class="prod-empty">' + (canEdit ? 'No machines yet. Add a press or printer to start scheduling.' : 'No machines yet.') + '</p>';
+    w.rows.forEach(function (r) {
+      var m = r.machine, c = capBy[m.id] || { booked: 0, available: 0, pct: null, over: false };
+      var pct = c.available > 0 ? Math.min(100, Math.round(c.booked / c.available * 100)) : (c.booked > 0 ? 100 : 0);
+      html += '<section class="sched-row" data-machine-id="' + escapeHtml(m.id) + '"><div class="sched-machine">' +
+        '<div class="sched-machine-top"><strong class="sched-machine-name">' + escapeHtml(m.name) + '</strong>' +
+        (m.status !== 'active' ? '<span class="sched-badge down">' + escapeHtml(StuffMigrate.MACHINE_STATUS_LABEL[m.status] || m.status) + '</span>' : '') + '</div>' +
+        '<div class="muted-note">' + escapeHtml(StuffMigrate.MACHINE_TYPE_LABEL[m.type] || '') + '</div>' +
+        '<div class="sched-cap' + (c.over ? ' over' : '') + '"><div class="sched-cap-text">' + escapeHtml(schedHours(c.booked) + ' of ' + schedHours(c.available) + ' h' + (c.pct != null ? ' (' + c.pct + '%)' : '') + (c.over ? ', over' : '')) + '</div>' +
+        '<div class="sched-cap-bar"><span style="width:' + pct + '%"></span></div></div>' +
+        (canEdit ? '<button type="button" class="ghost sched-edit-machine" data-sched-machine="' + escapeHtml(m.id) + '">Edit machine</button>' : '') +
+        '</div><div class="sched-days">';
+      r.days.forEach(function (d) {
+        html += '<div class="sched-day' + (d.date === today ? ' is-today' : '') + '"><div class="sched-day-head">' + escapeHtml(prodDayLabel(d.date)) + '</div>' +
+          d.slots.map(schedSlotChipHtml).join('') +
+          (canEdit ? '<button type="button" class="sched-add" data-sched-add="' + escapeHtml(m.id) + '" data-sched-day="' + d.date + '">+ Add</button>' : '') + '</div>';
+      });
+      html += '</div></section>';
+    });
+    root.innerHTML = html + '</div>';
+    root.querySelectorAll('[data-sched-week]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var n = Number(b.getAttribute('data-sched-week'));
+        schedWeekStart = n === 0 ? '' : addDaysYmd(start, n);
+        renderApp();
+      });
+    });
+    root.querySelectorAll('[data-sched-machine]').forEach(function (b) { b.addEventListener('click', function () { openMachineModal(b.getAttribute('data-sched-machine')); }); });
+    root.querySelectorAll('[data-sched-add]').forEach(function (b) { b.addEventListener('click', function () { openSlotModal(null, { machineId: b.getAttribute('data-sched-add'), day: b.getAttribute('data-sched-day') }); }); });
+    root.querySelectorAll('[data-sched-slot]').forEach(function (b) { b.addEventListener('click', function () { openSlotModal(b.getAttribute('data-sched-slot')); }); });
+  }
+
+  function schedOrderOptions(selected) {
+    var opts = '<option value="">No order</option>';
+    (state.orders || []).filter(function (o) { return o && (o.currentStep !== 'closed' || o.id === selected); }).forEach(function (o) {
+      var po = (state.customerPos || []).find(function (p) { return p && p.id === o.poId; });
+      var cust = (state.customers || []).find(function (c) { return c && c.id === o.customerId; });
+      var text = (cust ? cust.name : 'Order') + (po && po.poNumber ? ' PO ' + po.poNumber : '');
+      opts += '<option value="' + escapeHtml(o.id) + '"' + (o.id === selected ? ' selected' : '') + '>' + escapeHtml(text) + '</option>';
+    });
+    return opts;
+  }
+
+  // slotId null: add a slot (defaults { machineId, day }). Otherwise edit, or for the floor, mark running or done.
+  function openSlotModal(slotId, defaults) {
+    var slot = slotId ? StuffMigrate.findSlot(state, slotId) : null;
+    if (slotId && !slot) return;
+    var canEdit = schedCan('schedule'), canRun = schedCan('schedule-run');
+    var editable = canEdit && (!slot || slot.status === 'planned');
+    var machines = (state.machines || []).filter(function (m) { return m && !m.archived; });
+    var d = defaults || {};
+    var day = slot ? StuffMigrate.ptDay(slot.start) : (d.day || ptToday());
+    var endDay = slot ? StuffMigrate.ptDay(slot.end) : day;
+    var st = slot ? StuffMigrate.ptClock(slot.start) : '08:00', en = slot ? StuffMigrate.ptClock(slot.end) : '12:00';
+    var mid = slot ? slot.machineId : (d.machineId || (machines[0] && machines[0].id) || '');
+    var html = '<div class="modal-title-row"><h2>' + (slot ? 'Machine slot' : 'Add machine time') + '</h2></div><form id="sched-slot-form">';
+    if (slot) html += '<p class="sched-slot-summary"><strong>' + escapeHtml(StuffMigrate.SLOT_STATUS_LABEL[slot.status]) + '</strong>' + (slot.label ? ': ' + escapeHtml(slot.label) : '') + '</p>' +
+      (slot.status === 'cancelled' ? '<p class="muted-note">Cancelled: ' + escapeHtml(slot.cancelReason || '') + '</p>' : '');
+    var dis = editable ? '' : ' disabled';
+    html += '<div class="field"><label for="ss-machine">Machine</label><select id="ss-machine"' + dis + '>' + machines.map(function (m) {
+      return '<option value="' + escapeHtml(m.id) + '"' + (m.id === mid ? ' selected' : '') + '>' + escapeHtml(m.name) + '</option>';
+    }).join('') + '</select></div>' +
+      '<div class="row"><div class="field"><label for="ss-day">Day</label><input type="date" id="ss-day" value="' + day + '"' + dis + ' /></div>' +
+      '<div class="field"><label for="ss-start">Start</label><input type="time" id="ss-start" step="900" value="' + st + '"' + dis + ' /></div></div>' +
+      '<div class="row"><div class="field"><label for="ss-endday">Ends on</label><input type="date" id="ss-endday" value="' + endDay + '"' + dis + ' /></div>' +
+      '<div class="field"><label for="ss-end">End</label><input type="time" id="ss-end" step="900" value="' + en + '"' + dis + ' /></div></div>';
+    if (!slot) html += '<div class="field"><label for="ss-order">Order</label><select id="ss-order">' + schedOrderOptions('') + '</select></div>';
+    html += '<div class="row"><div class="field"><label for="ss-qty">Planned qty</label><input type="number" id="ss-qty" min="0" step="1" value="' + (slot && slot.plannedQty != null ? slot.plannedQty : '') + '"' + dis + ' /></div>' +
+      '<div class="field"><label for="ss-mold">Mold code</label><input type="text" id="ss-mold" maxlength="40" value="' + escapeHtml(slot && slot.moldCode || '') + '"' + dis + ' /></div></div>' +
+      '<div class="field"><label for="ss-operator">Operator</label><input type="text" id="ss-operator" value="' + escapeHtml(slot && slot.operator || '') + '"' + dis + ' /></div>';
+    if (canEdit && slot && slot.status !== 'cancelled' && slot.status !== 'done') {
+      html += '<div class="field"><label for="ss-cancel-reason">Cancel this slot? Say why.</label><input type="text" id="ss-cancel-reason" maxlength="140" placeholder="Reason" /></div>';
+    }
+    html += '<div class="sched-error" id="ss-error" role="alert"></div><div class="modal-actions">';
+    if (canRun && slot && slot.status !== 'cancelled') {
+      if (slot.status === 'planned') html += '<button type="button" class="prod-btn start" data-ss-status="running">Start</button><button type="button" class="prod-btn done" data-ss-status="done">Done</button>';
+      else if (slot.status === 'running') html += '<button type="button" class="prod-btn done" data-ss-status="done">Done</button><button type="button" class="prod-btn ghost" data-ss-status="planned">Undo</button>';
+      else html += '<button type="button" class="prod-btn ghost" data-ss-status="running">Undo</button>';
+    }
+    if (canEdit && slot && slot.status !== 'cancelled' && slot.status !== 'done') html += '<button type="button" class="prod-btn block" id="ss-cancel">Cancel slot</button>';
+    html += '<span class="spacer"></span><button type="button" class="ghost" data-job-cancel>Close</button>' + (editable ? '<button type="submit">' + (slot ? 'Save' : 'Schedule') + '</button>' : '') + '</div></form>';
+    var m = openJobModal(html, 'sm');
+    function fail(msg) { m.querySelector('#ss-error').textContent = msg; showToast(msg); }
+    function val(id) { var el = m.querySelector('#' + id); return el ? el.value : ''; }
+    m.querySelectorAll('[data-ss-status]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        try { StuffMigrate.setSlotStatus(state, slot, b.getAttribute('data-ss-status'), schedOpts()); } catch (e) { fail(e.message || 'Could not change it.'); return; }
+        save(); closeJobModal(); renderApp();
+      });
+    });
+    var cancelBtn = m.querySelector('#ss-cancel');
+    if (cancelBtn) cancelBtn.addEventListener('click', function () {
+      try { StuffMigrate.cancelSlot(state, slot, val('ss-cancel-reason'), schedOpts()); } catch (e) { fail(e.message || 'Could not cancel it.'); return; }
+      save(); closeJobModal(); showToast('Slot cancelled. Its tasks are archived.'); renderApp();
+    });
+    m.querySelector('#sched-slot-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (!editable) return;
+      var f = { machineId: val('ss-machine'), day: val('ss-day'), startTime: val('ss-start'), endDay: val('ss-endday'), endTime: val('ss-end'), moldCode: val('ss-mold'), plannedQty: val('ss-qty'), operator: val('ss-operator') };
+      try {
+        if (slot) { StuffMigrate.updateSlot(state, slot, f, schedOpts()); }
+        else { f.orderId = val('ss-order'); StuffMigrate.scheduleSlot(state, f, schedOpts()); }
+      } catch (err) { fail(err.message || 'Could not schedule it.'); return; }
+      save(); closeJobModal();
+      showToast(slot ? 'Slot saved.' : 'Scheduled. Setup, run, QC and pack tasks are in Production Today.');
+      renderApp();
+    });
+  }
+
+  // machineId '' adds a machine; otherwise edits it (name, type, status, shift hours) or archives it.
+  function openMachineModal(machineId) {
+    if (!schedCan('schedule')) { showToast('Only an admin can change machines.'); return; }
+    var mc = machineId ? StuffMigrate.findMachine(state, machineId) : null;
+    if (machineId && !mc) return;
+    var sh = mc ? mc.shiftHours : StuffMigrate.SHIFT_HOURS_DEFAULT;
+    var html = '<div class="modal-title-row"><h2>' + (mc ? 'Edit machine' : 'Add machine') + '</h2></div><form id="sched-machine-form">' +
+      '<div class="field"><label for="sm-name">Name</label><input type="text" id="sm-name" maxlength="60" required placeholder="Press 1" value="' + escapeHtml(mc ? mc.name : '') + '" /></div>' +
+      '<div class="row"><div class="field"><label for="sm-type">Type</label><select id="sm-type">' + StuffMigrate.MACHINE_TYPES.map(function (t) {
+        return '<option value="' + t + '"' + ((mc ? mc.type : 'compression_press') === t ? ' selected' : '') + '>' + escapeHtml(StuffMigrate.MACHINE_TYPE_LABEL[t]) + '</option>';
+      }).join('') + '</select></div><div class="field"><label for="sm-status">Status</label><select id="sm-status">' + StuffMigrate.MACHINE_STATUSES.map(function (t) {
+        return '<option value="' + t + '"' + ((mc ? mc.status : 'active') === t ? ' selected' : '') + '>' + escapeHtml(StuffMigrate.MACHINE_STATUS_LABEL[t]) + '</option>';
+      }).join('') + '</select></div></div><div class="field"><label>Shift hours per weekday</label><div class="sched-shift">' +
+      ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].map(function (k) {
+        return '<label class="sched-shift-day">' + k.charAt(0).toUpperCase() + k.slice(1) + '<input type="number" min="0" max="24" step="0.5" data-sm-hours="' + k + '" value="' + sh[k] + '" /></label>';
+      }).join('') + '</div></div>';
+    if (mc) html += '<div class="field"><label for="sm-archive-reason">Archive this machine? Say why.</label><input type="text" id="sm-archive-reason" maxlength="140" placeholder="Reason" /></div>';
+    html += '<div class="sched-error" id="sm-error" role="alert"></div><div class="modal-actions">' + (mc ? '<button type="button" class="prod-btn block" id="sm-archive">Archive</button>' : '') +
+      '<span class="spacer"></span><button type="button" class="ghost" data-job-cancel>Cancel</button><button type="submit">' + (mc ? 'Save' : 'Add') + '</button></div></form>';
+    var m = openJobModal(html, 'sm');
+    function fail(msg) { m.querySelector('#sm-error').textContent = msg; showToast(msg); }
+    function fields() {
+      var hours = {};
+      m.querySelectorAll('[data-sm-hours]').forEach(function (i) { hours[i.getAttribute('data-sm-hours')] = i.value; });
+      return { name: m.querySelector('#sm-name').value, type: m.querySelector('#sm-type').value, status: m.querySelector('#sm-status').value, shiftHours: hours };
+    }
+    m.querySelector('#sched-machine-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      try {
+        if (mc) StuffMigrate.updateMachine(state, mc, fields(), schedOpts());
+        else StuffMigrate.newMachine(state, fields(), schedOpts());
+      } catch (err) { fail(err.message || 'Could not save it.'); return; }
+      save(); closeJobModal(); showToast(mc ? 'Machine saved.' : 'Machine added.'); renderApp();
+    });
+    var ar = m.querySelector('#sm-archive');
+    if (ar) ar.addEventListener('click', function () {
+      try { StuffMigrate.archiveMachine(state, mc, m.querySelector('#sm-archive-reason').value, schedOpts()); } catch (err) { fail(err.message || 'Could not archive it.'); return; }
+      save(); closeJobModal(); showToast('Machine archived.'); renderApp();
+    });
+  }
+
+  // Missed production tasks as items in the Today inbox (counted in the Today number).
+  function productionTodayInboxItems() {
+    var today = ptToday();
+    var f = StuffMigrate.productionTaskFlags(prodTaskList(), today);
+    var seen = {};
+    var items = [];
+    function days(a, b) { return Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86400000); }
+    f.overdue.forEach(function (t) {
+      seen[t.id] = true;
+      var n = days(t.dueDate, today);
+      items.push({ key: 'production:' + t.id, kind: 'production', id: t.id, dealId: t.dealId || null, type: 'task', typeLabel: 'Production', title: t.title, company: '', stage: '', stageLabel: '',
+        why: 'Production task overdue by ' + n + ' day' + (n === 1 ? '' : 's'), age: n });
+    });
+    f.notStarted.forEach(function (t) {
+      if (seen[t.id]) return;
+      var n = days(t.scheduledDate, today);
+      items.push({ key: 'production:' + t.id, kind: 'production', id: t.id, dealId: t.dealId || null, type: 'task', typeLabel: 'Production', title: t.title, company: '', stage: '', stageLabel: '',
+        why: 'Not started, scheduled ' + prodDayLabel(t.scheduledDate), age: n });
+    });
+    return items;
+  }
+
   var dragPoId = null;
 
+  // Production and viewer roles (#156) see Today, Week and Jobs only: no values, POs, orders or the card board.
+  var FLOOR_PROD_VIEWS = [['today', 'Today'], ['week', 'Week'], ['schedule', 'Schedule'], ['jobs', 'Jobs']];
+  var floorJobsCache = []; // kept outside state: normalizeState only keeps known keys
+  function prodViewsFor() { return floorMode() ? FLOOR_PROD_VIEWS : PROD_VIEWS; }
   function productionView() {
     var v = null;
     try { v = localStorage.getItem(PROD_VIEW_KEY); } catch (e) { v = null; }
-    return PROD_VIEWS.some(function (x) { return x[0] === v; }) ? v : 'active';
+    var list = prodViewsFor();
+    return list.some(function (x) { return x[0] === v; }) ? v : (floorMode() ? 'today' : 'active');
+  }
+
+  // Jobs on the floor: ship-to summary only (PO number, customer, SKU, qty, due, ship-to). No prices.
+  function renderFloorJobsView(root) {
+    var jobs = floorJobsCache.slice().sort(function (a, b) { return String(a.dueDate || '9999').localeCompare(String(b.dueDate || '9999')) || String(a.poNumber).localeCompare(String(b.poNumber)); });
+    if (!jobs.length) { root.innerHTML = '<div class="file-empty">No open jobs.</div>'; return; }
+    root.innerHTML = '<div class="floor-jobs">' + jobs.map(function (j) {
+      return '<div class="floor-job"><div class="floor-job-top"><strong>' + escapeHtml(j.customer || '') + '</strong> <span class="muted-note">' + escapeHtml(j.poNumber ? 'PO ' + j.poNumber : '') + '</span></div>' +
+        '<div>' + escapeHtml(j.sku || '') + (j.qty != null ? ' x ' + escapeHtml(Number(j.qty).toLocaleString('en-US')) : '') + '</div>' +
+        '<div class="muted-note">Due ' + escapeHtml(j.dueDate || 'no date') + '</div>' +
+        (j.shipTo ? '<div class="floor-job-ship">Ship to: ' + escapeHtml(j.shipTo) + (j.shipVia ? ' (' + escapeHtml(j.shipVia) + ')' : '') + '</div>' : '') + '</div>';
+    }).join('') + '</div>';
   }
   function setProductionView(v) {
     try { localStorage.setItem(PROD_VIEW_KEY, v); } catch (e) { /* ignore */ }
@@ -13705,9 +15181,9 @@
       bar.hidden = true; root.hidden = true; root.innerHTML = ''; board.hidden = false;
       return false;
     }
-    var view = stagesEditMode ? 'board' : productionView();
+    var view = stagesEditMode && !floorMode() ? 'board' : productionView();
     bar.hidden = false;
-    bar.innerHTML = PROD_VIEWS.map(function (x) {
+    bar.innerHTML = prodViewsFor().map(function (x) {
       return '<button type="button" class="prod-view-tab' + (x[0] === view ? ' active' : '') + '" data-prod-view="' + x[0] + '">' + escapeHtml(x[1]) + '</button>';
     }).join('');
     bar.querySelectorAll('[data-prod-view]').forEach(function (b) {
@@ -13722,6 +15198,11 @@
     root.hidden = false;
     if (view === 'active') renderActiveView(root);
     else if (view === 'pos') renderPoKickoffBoard(root);
+    else if (view === 'orders') renderOrdersView(root);
+    else if (view === 'today') renderProdTodayView(root);
+    else if (view === 'week') renderProdWeekView(root);
+    else if (view === 'schedule') renderScheduleView(root);
+    else if (view === 'jobs') renderFloorJobsView(root);
     else renderDueView(root);
     return true;
   }
@@ -14969,8 +16450,8 @@
   // except the local change log mirror of admin decisions.
   // =====================================================================
 
-  var ACCESS_SECTION_LABELS = { quotes: 'Quotes', 'cold-leads': 'Cold Leads', inbound: 'Inbound Leads', customers: 'Customers', tasks: 'Tasks', 'pp-tooling': 'Tooling' };
-  var ACCESS_SECTION_KEYS = ['quotes', 'cold-leads', 'inbound', 'customers', 'tasks', 'pp-tooling'];
+  var ACCESS_SECTION_LABELS = { quotes: 'Quotes', 'cold-leads': 'Cold Leads', inbound: 'Inbound Leads', customers: 'Customers', tasks: 'Tasks', 'pp-tooling': 'Tooling', chat: 'Bot chat replies', events: 'Bot events' };
+  var ACCESS_SECTION_KEYS = ['quotes', 'cold-leads', 'inbound', 'customers', 'tasks', 'pp-tooling', 'chat', 'events'];
   var profileTab = 'me';
   var profileData = { loading: false, error: '', profile: null, myRequests: [], requests: [], grants: [], users: [], audit: null, loadedAt: 0 };
   var grantEditing = null; // { kind: 'grant'|'request', id }
@@ -15216,7 +16697,7 @@
     var html = '<div class="section-title">Request bot access</div>';
     html += '<p class="muted-note">Let a bot (HelperBot or another AI helper with its own Google account) act for you in the sections you choose. An admin reviews every request. You can only request up to your own access.</p>';
     html += '<form id="bot-req-form" class="bot-req-form"><div class="row">' +
-      '<div class="field"><label for="br-email">Bot email</label><input type="email" id="br-email" placeholder="assistant@example.com" required /></div>' +
+      '<div class="field"><label for="br-email">Bot email</label><input type="email" id="br-email" placeholder="teammate@example.com" required /></div>' +
       '<div class="field"><label for="br-name">Bot name</label><input type="text" id="br-name" placeholder="HelperBot" required /></div></div>' +
       '<div class="field"><label>Sections</label>' + sectionsEditorHtml('br', {}, profileIsAdmin()) + '</div>' +
       '<div class="field"><label for="br-reason">Reason</label><textarea id="br-reason" rows="2" required placeholder="What will the bot do for you?"></textarea></div>' +
@@ -15273,16 +16754,18 @@
 
   function peopleHtml() {
     var rulesPending = profileData.audit === null;
-    var html = '<div class="section-title people-head">People<button type="button" id="inv-open"' + (inviteOpen ? ' hidden' : '') + '>Invite user</button></div>';
+    var html = '<div class="section-title people-head">Team<button type="button" id="inv-open"' + (inviteOpen ? ' hidden' : '') + '>Add person</button></div>';
     if (inviteOpen) {
       html += '<form id="invite-form" class="bot-req-form"><div class="row">' +
-        '<div class="field"><label for="inv-email">Google email</label><input type="email" id="inv-email" placeholder="name@example.com" required /></div>' +
+        '<div class="field"><label for="inv-email">Google email</label><input type="email" id="inv-email" placeholder="teammate@example.com" required /></div>' +
         '<div class="field"><label for="inv-name">Name</label><input type="text" id="inv-name" placeholder="Optional" /></div></div>' +
         '<div class="field"><label>Role</label><div class="inv-roles">' +
-        '<label><input type="radio" name="inv-role" value="member" checked /> Member</label>' +
-        '<label><input type="radio" name="inv-role" value="admin" /> Admin</label></div></div>' +
+        StuffMigrate.TEAM_ROLES.map(function (r) {
+          return '<label><input type="radio" name="inv-role" value="' + r + '"' + (r === StuffMigrate.DEFAULT_NEW_TEAM_ROLE ? ' checked' : '') + ' /> <strong>' + escapeHtml(StuffMigrate.TEAM_ROLE_LABEL[r]) + '</strong> ' +
+            '<span class="muted-note">' + escapeHtml(StuffMigrate.TEAM_ROLE_NOTE[r]) + '</span></label>';
+        }).join('') + '</div></div>' +
         '<div class="field"><label>Sections</label>' + sectionsEditorHtml('inv', {}, true) +
-        '<p class="muted-note">Section access is saved on the profile. The Matrix does not limit people by section yet, so anyone invited can see and edit every board.</p></div>' +
+        '<p class="muted-note">Bot-style section access is saved on the profile. What a person can see comes from their role.</p></div>' +
         '<div class="detail-actions"><button type="button" class="ghost" id="inv-cancel">Cancel</button><span class="spacer"></span><button type="submit" id="inv-send">Invite</button></div></form>';
     }
     if (lastInvite) {
@@ -15303,17 +16786,26 @@
     });
     if (!users.length) return html + '<div class="file-empty">No profiles yet.</div>';
     html += '<div class="table-wrap"><table class="kpi-table people-list"><thead><tr><th>Person</th><th>Role</th><th>Sections</th><th>Status</th><th>Invited</th><th></th></tr></thead><tbody>';
+    var meEmail = (accessApi().me() || {}).email;
     users.forEach(function (u) {
+      var tr = StuffMigrate.teamRoleOf(u);
       var roles = (u.roles && u.roles.length) ? u.roles.join(', ') : 'member';
       var status = u.status || (accessApi().isOnAllowlist(u.id) ? 'allowlist' : 'no access');
+      var isMe = u.id === meEmail, fixed = accessApi().isOnAllowlist(u.id);
+      var roleCell = tr.role === 'none' ? 'Deactivated' : (tr.legacy ? 'No role set (' + StuffMigrate.TEAM_ROLE_LABEL[tr.role] + ' access)' : StuffMigrate.TEAM_ROLE_LABEL[tr.role]);
+      var roleSelect = (isMe || fixed || tr.role === 'none') ? '' :
+        '<select data-urole aria-label="Role for ' + escapeHtml(u.id) + '"><option value="">Change role</option>' +
+        StuffMigrate.TEAM_ROLES.filter(function (r) { return r !== tr.role || tr.legacy; }).map(function (r) { return '<option value="' + r + '">' + escapeHtml(StuffMigrate.TEAM_ROLE_LABEL[r]) + '</option>'; }).join('') + '</select>';
       html += '<tr data-user="' + escapeHtml(u.id) + '"><td><strong>' + escapeHtml(u.displayName || u.id) + '</strong>' +
         (u.displayName ? '<div class="muted-note">' + escapeHtml(u.id) + '</div>' : '') + '</td>' +
-        '<td>' + escapeHtml(roles) + '</td>' +
-        '<td>' + escapeHtml(roles.indexOf('admin') !== -1 ? 'All (admin)' : sectionsText(u.sectionGrants)) + '</td>' +
+        '<td>' + escapeHtml(roleCell) + '</td>' +
+        '<td>' + escapeHtml(tr.role === 'admin' || roles.indexOf('admin') !== -1 ? 'All (admin)' : sectionsText(u.sectionGrants)) + '</td>' +
         '<td><span class="badge st-' + escapeHtml(status.replace(/\s+/g, '-')) + '">' + escapeHtml(status) + '</span></td>' +
         '<td>' + (u.invitedBy ? escapeHtml(u.invitedBy) + '<div class="muted-note">' + escapeHtml(fmtWhen(u.invitedAt)) + '</div>' : '') + '</td>' +
-        '<td class="access-actions">' + (u.status === 'invited' ?
-          '<button type="button" class="ghost" data-uact="message">Invite message</button><button type="button" class="ghost" data-uact="cancel-invite">Cancel invite</button>' : '') + '</td></tr>';
+        '<td class="access-actions">' + roleSelect + (u.status === 'invited' ?
+          '<button type="button" class="ghost" data-uact="message">Invite message</button><button type="button" class="ghost" data-uact="cancel-invite">Cancel invite</button>' : '') +
+        (tr.role === 'none' ? '<button type="button" class="ghost" data-uact="reactivate">Reactivate</button>' :
+          (!isMe && !fixed && u.status !== 'invited' ? '<button type="button" class="danger" data-uact="deactivate">Deactivate</button>' : '')) + '</td></tr>';
     });
     return html + '</tbody></table></div>';
   }
@@ -15335,7 +16827,7 @@
       var helperbot = profileData.grants.filter(function (g) { return g.status === 'active'; });
       html += '<form id="bk-form" class="bot-req-form"><div class="row">' +
         '<div class="field"><label for="bk-name">Bot name</label><input type="text" id="bk-name" placeholder="SalesBot" required /></div>' +
-        '<div class="field"><label for="bk-label">Bot label</label><input type="text" id="bk-label" placeholder="salesbot@bots.example" required />' +
+        '<div class="field"><label for="bk-label">Bot label</label><input type="text" id="bk-label" placeholder="bot@bots.example" required />' +
         '<p class="muted-note">Shown as who made each change.</p></div></div>' +
         '<div class="row"><div class="field"><label for="bk-sop">SOP bot</label><select id="bk-sop"><option value="">None</option>' +
         StuffMigrate.sopBots(state).map(function (b) { return '<option value="' + escapeHtml(b.id) + '">' + escapeHtml(b.label) + '</option>'; }).join('') + '</select>' +
@@ -15401,7 +16893,7 @@
       var label = document.getElementById('bk-label').value.trim().toLowerCase();
       var map = readSectionsEditor(body, 'bk');
       if (!name) { alert('Enter a bot name.'); return; }
-      if (!/^[a-z0-9._+-]+@[a-z0-9.-]+$/.test(label)) { alert('The bot label looks like salesbot@bots.example.'); return; }
+      if (!/^[a-z0-9._+-]+@[a-z0-9.-]+$/.test(label)) { alert('The bot label looks like bot@bots.example.'); return; }
       if (!Object.keys(map).length) { alert('Pick at least one section.'); return; }
       if (!confirm('Create a key for ' + name + ' (' + label + ') to act for ' + (accessApi().me().email) + '?\n\n' + sectionsText(map))) return;
       var btn = document.getElementById('bk-create');
@@ -15470,7 +16962,7 @@
       var email = document.getElementById('inv-email').value.trim().toLowerCase();
       var name = document.getElementById('inv-name').value.trim();
       var roleEl = form.querySelector('input[name="inv-role"]:checked');
-      var role = roleEl ? roleEl.value : 'member';
+      var role = roleEl ? roleEl.value : StuffMigrate.DEFAULT_NEW_TEAM_ROLE;
       var map = readSectionsEditor(body, 'inv');
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { alert('Enter a valid Google email.'); return; }
       if (accessApi().isOnAllowlist(email)) { alert(email + ' can already sign in.'); return; }
@@ -15484,12 +16976,35 @@
         return done('Invited ' + email, res, 'Invited ' + email + ' as ' + role + (role === 'admin' ? '' : ': ' + sectionsText(map)), email, 'user');
       }).catch(function (err) { btn.disabled = false; fail(err); });
     });
+    body.querySelectorAll('tr[data-user] [data-urole]').forEach(function (sel) {
+      sel.addEventListener('change', function () {
+        var role = sel.value;
+        var id = sel.closest('tr').getAttribute('data-user');
+        var u = profileData.users.find(function (x) { return x.id === id; });
+        if (!u || !role) return;
+        if (!confirm('Change ' + u.id + ' to ' + StuffMigrate.TEAM_ROLE_LABEL[role] + '?\n\n' + StuffMigrate.TEAM_ROLE_NOTE[role])) { sel.value = ''; return; }
+        accessApi().setTeamRole(u, role).then(function (res) { return done('Role changed', res, 'Changed ' + u.id + ' to ' + role, u.id, 'user'); }).catch(fail);
+      });
+    });
     body.querySelectorAll('tr[data-user] [data-uact]').forEach(function (b) {
       b.addEventListener('click', function () {
         var id = b.closest('tr').getAttribute('data-user');
         var u = profileData.users.find(function (x) { return x.id === id; });
         if (!u) return;
-        if (b.getAttribute('data-uact') === 'message') { inviteOpen = false; lastInvite = { email: u.id }; renderAccessAdmin(body); return; }
+        var act = b.getAttribute('data-uact');
+        if (act === 'message') { inviteOpen = false; lastInvite = { email: u.id }; renderAccessAdmin(body); return; }
+        if (act === 'deactivate') {
+          if (!confirm('Deactivate ' + u.id + '? They cannot sign in until you reactivate them. Their profile and history stay.')) return;
+          accessApi().deactivateUser(u).then(function (res) { return done('Deactivated ' + u.id, res, 'Deactivated ' + u.id, u.id, 'user'); }).catch(fail);
+          return;
+        }
+        if (act === 'reactivate') {
+          accessApi().reactivateUser(u).then(function (res) {
+            lastInvite = { email: u.id };
+            return done('Reactivated ' + u.id, res, 'Reactivated ' + u.id, u.id, 'user');
+          }).catch(fail);
+          return;
+        }
         if (!confirm('Cancel the invite for ' + u.id + '? They will not be able to sign in.')) return;
         accessApi().cancelInvite(u).then(function (res) {
           if (lastInvite && lastInvite.email === u.id) lastInvite = null;
@@ -15759,6 +17274,7 @@
       getState: function () { return state; },
       snapshotLocal: function (label) { try { takeSnapshot(label); } catch (e) { /* storage full: nothing to keep */ } },
       setState: function (s) {
+        floorJobsCache = (s && s.settings && s.settings.floor && Array.isArray(s.floorJobs)) ? s.floorJobs : [];
         if (s && !(s.settings && s.settings.skuJobs1)) snapshotBeforeSkuJobs(JSON.stringify(s));
         if (s && StuffMigrate.wonStagePending(s)) snapshotBeforeWonStage(JSON.stringify(s));
         if (s && StuffMigrate.awaitingPaymentPending(s)) snapshotBeforeAwaiting(JSON.stringify(s));
@@ -15771,6 +17287,7 @@
       render: function () { try { detectNewInboundLeads(); openLeadFromHash(); } catch (e) { /* alert only */ } renderApp(); },
       onCloudConflict: function (remote) { onCloudConflict(remote); },
       onCloudSaveError: function (err) { onCloudSaveError(err); },
+      setTeamRole: function (role, legacy) { setTeamRole(role, legacy); },
       setAuthUser: function (user) {
         if (!user) {
           auth.signedIn = false;

@@ -2,19 +2,24 @@
  * Matrix CRM: backups (issue #111). Pure logic plus thin Firestore / Storage calls, so the
  * tests can run it against in-memory fakes. Used by nightlyBackup and backupAdmin in index.js.
  *
- * Layout in the private bucket YOUR-PROJECT-ID-backups:
+ * Layout in the private bucket matrix-matrix-backups:
  *   daily/YYYY-MM-DD.json     kept 30 days (lifecycle rule)
  *   monthly/YYYY-MM.json      copy of the first backup of each month, kept 12 months
+ *   archive/snapshots/{id}.json  workspaceSnapshots older than SNAPSHOT_INLINE_DAYS, written once, never
+ *                             deleted by code (issue #169). The daily file only holds recent snapshots.
  * Status doc backups/{YYYY-MM-DD}: { date, status, startedAt, finishedAt, counts, bytes, sha256, file, error }
  */
 "use strict";
 
 const crypto = require("crypto");
 
-const BUCKET = "YOUR-PROJECT-ID-backups";
+const BUCKET = "matrix-matrix-backups";
 const STATUS_COLLECTION = "backups";
 const SNAPSHOT_COLLECTION = "workspaceSnapshots";
 const TZ = "America/Los_Angeles";
+// Snapshots newer than this many days stay inside daily/*.json; older ones go to archive/snapshots/.
+const SNAPSHOT_INLINE_DAYS = 14;
+const SNAPSHOT_ARCHIVE_PREFIX = "archive/snapshots/";
 // Never back up the status docs themselves.
 const SKIP_COLLECTIONS = new Set([STATUS_COLLECTION]);
 const RESTORE_TARGETS = { main: "workspace/main", staging: "workspace/staging" };
@@ -58,33 +63,63 @@ function fromJson(v) {
   return out;
 }
 
+// Snapshot age from takenAt (ISO string, Date or Timestamp). null when missing or unreadable: such a
+// snapshot is never archived out of the daily file.
+function takenAtMs(v) {
+  if (!v) return null;
+  const t = typeof v.toDate === "function" ? v.toDate().getTime() : new Date(v).getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
+function snapshotArchiveName(id) { return SNAPSHOT_ARCHIVE_PREFIX + encodeURIComponent(id) + ".json"; }
+
 // Every document under a collection and every subcollection under those, recursively. First level
 // documents go to `docs`; records below them (the #103 / #114 split: workspace/main/deals/...) go to
 // `subdocs`, keyed by full document path.
-async function walkCollection(col, docs, subdocs, depth) {
+// `archive` (optional, snapshots collection only): { cutoffMs, bucket, stats }. A first level doc older
+// than the cutoff is written once to the archive (with its records) and left out of docs/subdocs.
+async function walkCollection(col, docs, subdocs, depth, archive) {
   const snap = await col.get();
   for (const d of snap.docs) {
     const data = toJson(d.data());
+    const subs = d.ref && typeof d.ref.listCollections === "function" ? await d.ref.listCollections() : [];
+    const t = depth === 0 && archive ? takenAtMs(data && data.takenAt) : null;
+    if (t !== null && t < archive.cutoffMs) {
+      const mine = {};
+      for (const sub of subs) await walkCollection(sub, {}, mine, 1);
+      const file = archive.bucket.file(snapshotArchiveName(d.id));
+      const [exists] = await file.exists();
+      if (!exists) {
+        await file.save(JSON.stringify({ format: "matrix-matrix-snapshot", version: 1, id: d.id, path: d.ref.path, data, subdocs: mine }), { contentType: "application/json", resumable: false });
+      }
+      archive.stats.archived += 1;
+      continue;
+    }
     if (depth === 0) docs[d.id] = data;
     else subdocs[d.ref.path] = data;
-    if (d.ref && typeof d.ref.listCollections === "function") {
-      for (const sub of await d.ref.listCollections()) await walkCollection(sub, docs, subdocs, depth + 1);
-    }
+    if (depth === 0 && archive) archive.stats.inline += 1;
+    for (const sub of subs) await walkCollection(sub, docs, subdocs, depth + 1);
   }
 }
 
 // Every collection in the database, so new ones are covered without a code change.
-// Returns { collections: { col: { docId: data } }, subdocs: { "col/doc/sub/id": data } }.
-async function collectAll(db) {
+// Returns { collections: { col: { docId: data } }, subdocs: { "col/doc/sub/id": data }, snapshotStats }.
+// With `bucket`, workspaceSnapshots older than SNAPSHOT_INLINE_DAYS are archived instead of inlined.
+async function collectAll(db, opts) {
   const collections = {};
   const subdocs = {};
+  const o = opts || {};
+  const snapshotStats = { inline: 0, archived: 0 };
   for (const col of await db.listCollections()) {
     if (SKIP_COLLECTIONS.has(col.id)) continue;
     const docs = {};
-    await walkCollection(col, docs, subdocs, 0);
+    const archive = col.id === SNAPSHOT_COLLECTION && o.bucket
+      ? { bucket: o.bucket, stats: snapshotStats, cutoffMs: (o.now || new Date()).getTime() - (o.inlineDays || SNAPSHOT_INLINE_DAYS) * 86400000 }
+      : null;
+    await walkCollection(col, docs, subdocs, 0, archive);
     collections[col.id] = docs;
   }
-  return { collections, subdocs };
+  return { collections, subdocs, snapshotStats };
 }
 
 // Counts per top level collection, plus one entry per subcollection path ("workspace/main/deals").
@@ -125,7 +160,7 @@ async function runBackup({ db, bucket, now }) {
   const statusRef = db.collection(STATUS_COLLECTION).doc(date);
   try {
     await assertBucketPrivate(bucket);
-    const { collections, subdocs } = await collectAll(db);
+    const { collections, subdocs, snapshotStats } = await collectAll(db, { bucket, now: now || new Date() });
     const text = buildBackupText(date, collections, startedAt, subdocs);
     const sha = sha256Hex(text);
     const bytes = Buffer.byteLength(text, "utf8");
@@ -140,6 +175,7 @@ async function runBackup({ db, bucket, now }) {
     const status = {
       date, status: "ok", startedAt, finishedAt: new Date().toISOString(),
       counts: countsOf(collections, subdocs), bytes, sha256: sha, file, monthly, error: null,
+      snapshotsInline: snapshotStats.inline, snapshotsArchived: snapshotStats.archived,
     };
     await statusRef.set(status);
     return status;
@@ -289,7 +325,7 @@ async function restoreWorkspace({ db, bucket, date, monthly, target, confirm, ac
 }
 
 module.exports = {
-  BUCKET, STATUS_COLLECTION, SNAPSHOT_COLLECTION, TZ, RESTORE_WORD,
+  BUCKET, SNAPSHOT_INLINE_DAYS, snapshotArchiveName, STATUS_COLLECTION, SNAPSHOT_COLLECTION, TZ, RESTORE_WORD,
   sha256Hex, pacificDate, validDate, toJson, fromJson, collectAll, countsOf, buildBackupText, assertBucketPrivate,
   dailyName, monthlyName, runBackup, diffStates, diffRecords, collectRecords, recordsFromBackup, loadBackup, restoreWorkspace,
 };

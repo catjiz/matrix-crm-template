@@ -1,7 +1,7 @@
 {
   "name": "Matrix CRM",
   "short_name": "Matrix",
-  "description": "Matrix CRM, Stuff Manufacturing internal system: leads, customers, pre-production and operations boards, tasks.",
+  "description": "Matrix CRM, Example Molding Co. internal system: leads, customers, pre-production and operations boards, tasks.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

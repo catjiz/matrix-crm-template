@@ -11,9 +11,9 @@ REGION="us-central1"
 
 # HTTPS functions (functions/index.js and functions/gmail-functions.js). gmailLink also serves the
 # Gmail link callback (same function). Keep tests/invoker-test.js in sync when adding one.
-# Not listed because they do not exist yet: events (ERP-3), meowWebhook (ERP-1). Add them with the function.
-FUNCTIONS="backupAdmin patchDeals gmailLink csProjects followUpSweep jotformIntake seedJarvisBotGrant"
-# Extra names for a one-off run: EXTRA_FUNCTIONS="events meowWebhook" bash tools/post-deploy-invoker.sh
+# Not listed because they do not exist yet: events (ERP-3), bankWebhook (ERP-1). Add them with the function.
+FUNCTIONS="backupAdmin patchDeals events chatSend gmailLink gmailBackfill csProjects followUpSweep jotformIntake seedHelperBotBotGrant bankSyncNow"
+# Extra names for a one-off run: EXTRA_FUNCTIONS="events bankWebhook" bash tools/post-deploy-invoker.sh
 FUNCTIONS="$FUNCTIONS ${EXTRA_FUNCTIONS:-}"
 
 if ! command -v gcloud >/dev/null 2>&1; then

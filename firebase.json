@@ -41,6 +41,13 @@
         }
       },
       {
+        "source": "/api/chatSend",
+        "function": {
+          "functionId": "chatSend",
+          "region": "us-central1"
+        }
+      },
+      {
         "source": "/api/jotformIntake",
         "function": {
           "functionId": "jotformIntake",
@@ -76,6 +83,13 @@
         }
       },
       {
+        "source": "/api/bankSyncNow",
+        "function": {
+          "functionId": "bankSyncNow",
+          "region": "us-central1"
+        }
+      },
+      {
         "source": "/api/seedHelperBotBotGrant",
         "function": {
           "functionId": "seedHelperBotBotGrant",
@@ -96,15 +110,15 @@
       "predeploy": [
         "mkdir -p \"$RESOURCE_DIR/shared\" && cp migrate-v12.js \"$RESOURCE_DIR/shared/migrate-v12.js\""
       ],
+      "postdeploy": [
+        "bash \"$PROJECT_DIR/tools/post-deploy-invoker.sh\""
+      ],
       "ignore": [
         "node_modules",
         ".git",
         "firebase-debug.log",
         "firebase-debug.*.log",
         "*.local"
-      ],
-      "postdeploy": [
-        "bash tools/post-deploy-invoker.sh"
       ]
     }
   ]
