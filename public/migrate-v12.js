@@ -7545,6 +7545,16 @@
     return { orderId: order.id, from: res.from, to: res.to, status: res.status };
   }
 
+  // What is missing on a stuck order, with the date of the last sign of life (linked evidence, else when the step began).
+  function orderMissingText(o) {
+    var since = o.evidenceAt && o.evidenceAt > String((o.flow && o.flow[o.currentStep] || {}).at || '') ? o.evidenceAt : ((o.flow && o.flow[o.currentStep] || {}).at || o.createdAt);
+    var day = since ? ptDay(since) : '';
+    var md = day ? parseInt(day.slice(5, 7), 10) + '/' + parseInt(day.slice(8, 10), 10) : '';
+    var tail = md ? ' since ' + md : '';
+    var what = { po_received: 'No invoice or shipment linked', in_production: 'No invoice or shipment linked', ready_to_ship: 'Not shipped', shipped: 'No invoice linked', invoiced: 'No payment linked', paid: 'Not closed' }[o.currentStep];
+    return (what || ORDER_STEP_LABEL[o.currentStep] + ' is waiting') + tail;
+  }
+
   // Orders stuck past their step SLA, oldest first. Used by Today and by the ERP-4 drift check.
   // Closed orders never show.
   function orderStuckItems(state, nowMsArg) {
@@ -7554,7 +7564,7 @@
       if (isNaN(due) || due >= nowMs) return null;
       var days = Math.max(1, Math.floor((nowMs - due) / 86400000));
       return { orderId: o.id, step: o.currentStep, stepLabel: ORDER_STEP_LABEL[o.currentStep], dueAt: o.slaDueAt[o.currentStep], overdueDays: days,
-        label: orderLabel(state, o), dealId: o.dealId || null, why: ORDER_STEP_LABEL[o.currentStep] + ' is past its limit by ' + days + ' day' + (days === 1 ? '' : 's') };
+        label: orderLabel(state, o), dealId: o.dealId || null, why: orderMissingText(o) + ' (past its limit by ' + days + ' day' + (days === 1 ? '' : 's') + ')' };
     }).filter(Boolean).sort(function (a, b) { return String(a.dueAt).localeCompare(String(b.dueAt)); });
   }
 
@@ -7939,6 +7949,206 @@
   }
 
   // ---------------------------------------------------------------------
+  // Orders follow the money (issue #180). Billing entries and shipments that name a PO move its order forward, so
+  // nobody has to click and Today stops flagging live orders as stuck. Links are stored on the order
+  // (billingEntryIds); billing entries are never changed. Forward only, through advanceOrder, so flow, slaDueAt and
+  // the change log stay consistent. Unclear evidence is flagged, never guessed.
+  // ---------------------------------------------------------------------
+  var EVIDENCE_SOURCE = 'order-evidence';
+  var EVIDENCE_SLACK = 1; // dollars: a total within $1 of the PO counts as covering it
+
+  function evidenceNamesPo(text, poNumber) {
+    var pn = String(poNumber == null ? '' : poNumber).trim();
+    if (normalizePoNumber(pn).length < 4) return false; // too short to match safely
+    var re = new RegExp('(^|[^A-Za-z0-9])' + pn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9])', 'i');
+    return re.test(String(text || ''));
+  }
+
+  function evidenceIso(v) {
+    var s = String(v || '').trim();
+    if (!s) return '';
+    if (isIsoDay(s)) return s + 'T12:00:00.000Z';
+    var ms = Date.parse(s);
+    return isNaN(ms) ? '' : new Date(ms).toISOString();
+  }
+
+  function evidenceMaxIso(list) {
+    return list.filter(Boolean).reduce(function (a, b) { return !a || b > a ? b : a; }, '');
+  }
+
+  function evidenceEntryLabel(e) { return String(e.invoiceRef || e.description || e.id); }
+
+  // Which billing entries name which PO order. Returns { byOrder: { orderId: [entry] }, ambiguous: [{ entryId, reason }] }.
+  // An entry names a PO by a whole-token, case-insensitive match of the PO number in its description, ref, invoiceRef or
+  // notes, or by an explicit orderId / poId. Two POs matched by one entry means link nothing and report it.
+  function linkOrderEvidence(state) {
+    var orders = (state.orders || []).filter(function (o) { return o && o.poId && !o.archived && o.currentStep !== 'closed'; });
+    var out = { byOrder: {}, ambiguous: [] };
+    (state.billingEntries || []).forEach(function (e) {
+      if (!e || e.voided || !e.id) return;
+      var cands;
+      if (e.orderId || e.poId) {
+        cands = orders.filter(function (o) { return e.orderId ? o.id === e.orderId : o.poId === e.poId; });
+        cands = cands.filter(function (o) { return !e.customerId || !o.customerId || e.customerId === o.customerId; });
+      } else {
+        if (!e.customerId) return;
+        var text = [e.description, e.ref, e.invoiceRef, e.notes, e.note].join(' ');
+        cands = orders.filter(function (o) {
+          var po = orderPo(state, o);
+          return po && o.customerId === e.customerId && evidenceNamesPo(text, po.poNumber);
+        });
+      }
+      if (!cands.length) return;
+      if (cands.length > 1) {
+        var nums = {};
+        cands.forEach(function (o) { var po = orderPo(state, o); nums[normalizePoNumber(po && po.poNumber || o.poId)] = String(po && po.poNumber || o.poId); });
+        var names = Object.keys(nums).map(function (k) { return nums[k]; });
+        out.ambiguous.push({ entryId: e.id, reason: names.length > 1
+          ? 'Invoice ' + evidenceEntryLabel(e) + ' names two POs (' + names.join(', ') + ')'
+          : 'Invoice ' + evidenceEntryLabel(e) + ': PO ' + names[0] + ' matches two POs' });
+        return;
+      }
+      (out.byOrder[cands[0].id] || (out.byOrder[cands[0].id] = [])).push(e);
+    });
+    return out;
+  }
+
+  function evidencePaidAmount(e) {
+    var p = e.paidAmount != null && e.paidAmount !== '' ? Number(e.paidAmount) : Number(e.amount);
+    return isNaN(p) ? 0 : p;
+  }
+
+  // Applies the evidence for one order (mutates the order, appends one changeLog entry when something changed).
+  // entries: billing entries newly matched to it (stored links are kept and counted too). ctx: { at, by }.
+  // Idempotent: a second run changes nothing. Returns { changed, from, to, linkedNew, newEvidence, dealSet }.
+  function applyOrderEvidence(state, order, entries, ctx) {
+    ctx = ctx || {};
+    var at = ctx.at || nowIso(), by = ctx.by || RECONCILE_ACTOR;
+    var before = JSON.stringify(order);
+    var res = { changed: false, from: order.currentStep, to: order.currentStep, linkedNew: 0, newEvidence: false, dealSet: false };
+    if (!order || order.archived || order.currentStep === 'closed') return res;
+    var po = orderPo(state, order);
+
+    // 1. Links, stored on the order.
+    var ids = Array.isArray(order.billingEntryIds) ? order.billingEntryIds.slice() : [];
+    (entries || []).forEach(function (e) { if (ids.indexOf(e.id) === -1) { ids.push(e.id); res.linkedNew += 1; } });
+    if (res.linkedNew) order.billingEntryIds = ids;
+    var linked = ids.map(function (id) { return (state.billingEntries || []).find(function (e) { return e && e.id === id && !e.voided; }); }).filter(Boolean);
+    var money = linked.filter(function (e) { return e.category !== 'shipping'; }); // a shipping invoice is not the PO's price
+    var paid = money.filter(function (e) { return e.status === 'paid'; });
+    var invoiced = money.filter(function (e) { return e.status === 'invoiced' || e.status === 'paid'; });
+    var ships = (state.shipments || []).filter(function (s) { return s && !s.voided && s.orderId === order.id; });
+
+    // 2. Shipment quantities onto the line counters (never lower).
+    var ls = orderLines(order);
+    if (po) {
+      (po.lines || []).forEach(function (l) {
+        var sum = 0;
+        ships.forEach(function (s) { (s.lines || []).forEach(function (x) { if (x.lineId === l.id) sum += Number(x.qty) || 0; }); });
+        if (!sum) return;
+        var c = ls[l.id] || (ls[l.id] = { qtyShipped: 0, qtyInvoiced: 0, amountPaid: 0 });
+        var want = Math.min(num(l.qty) || 0, sum);
+        if ((Number(c.qtyShipped) || 0) < want) c.qtyShipped = want;
+      });
+    }
+
+    // 3. Steps, forward only.
+    var sla = orderSlaMap(state);
+    function dateOf(e) { return evidenceIso(e.paidAt) || evidenceIso(e.invoicedAt) || evidenceIso(e.date); }
+    function canMove(step) { return order.currentStep !== 'closed' && orderStepRank(step) > orderStepRank(order.currentStep); }
+    function fire(type, when, evId) {
+      if (!canMove(ORDER_EVENT_STEP[type])) return;
+      advanceOrder(order, { type: type, at: when || at, by: by, source: EVIDENCE_SOURCE, evidenceId: evId }, { po: po, sla: sla });
+    }
+    var lineJob = !!po && (po.lines || []).some(function (l) { return l.status === 'in_production' || l.status === 'shipped' || l.status === 'closed'; });
+    if (paid.length || ships.length || lineJob) {
+      var firsts = paid.map(function (e) { return { at: evidenceIso(e.paidAt), id: e.invoiceRef || e.id }; })
+        .concat(ships.map(function (s) { return { at: evidenceIso(s.shipDate), id: 'shipment:' + s.id }; })).filter(function (x) { return x.at; })
+        .sort(function (a, b) { return a.at < b.at ? -1 : 1; });
+      fire('job_started', firsts.length ? firsts[0].at : at, firsts.length ? firsts[0].id : 'po-line-status');
+    }
+    if (po && (po.lines || []).length) {
+      var t = orderTotals(order, po);
+      if (t.allShipped && ships.length) {
+        var lastShip = ships.slice().sort(function (a, b) { return String(a.shipDate) < String(b.shipDate) ? -1 : 1; }).pop();
+        fire('shipped', evidenceIso(lastShip.shipDate) || at, 'shipment:' + lastShip.id);
+      }
+      t = orderTotals(order, po);
+      var invTotal = invoiced.reduce(function (s, e) { return s + (Number(e.amount) || 0); }, 0);
+      if (t.amount > 0 && t.allShipped && invTotal >= t.amount - EVIDENCE_SLACK && invoiced.length) {
+        var lastInv = invoiced.slice().sort(function (a, b) { return dateOf(a) < dateOf(b) ? -1 : 1; }).pop();
+        fire('invoice_sent', dateOf(lastInv) || at, lastInv.invoiceRef || lastInv.id);
+      }
+      // Paid: lift the line counters by what the linked entries show beyond them, then move only when the PO is covered.
+      var paidTotal = paid.reduce(function (s, e) { return s + evidencePaidAmount(e); }, 0);
+      var have = Object.keys(ls).reduce(function (s, k) { return s + (Number(ls[k].amountPaid) || 0); }, 0);
+      var delta = roundCents(paidTotal - have);
+      if (delta > 0.005 && order.currentStep !== 'closed') {
+        orderApplyCounters(order, po, { type: 'payment_received', amount: delta }, []);
+        t = orderTotals(order, po);
+        order.partial = { shipped: t.anyShipped && !t.allShipped, invoiced: t.anyInvoiced && !t.allInvoiced, paid: t.anyPaid && !t.allPaid };
+      }
+      if (t.amount > 0 && paidTotal >= t.amount - EVIDENCE_SLACK && paid.length) {
+        var lastPaid = paid.slice().sort(function (a, b) { return dateOf(a) < dateOf(b) ? -1 : 1; }).pop();
+        fire('payment_received', dateOf(lastPaid) || at, lastPaid.invoiceRef || lastPaid.id);
+      }
+    }
+
+    // 4. New evidence restarts the clock for the current step, from the evidence's real date. It only ever extends the limit.
+    var seen = Array.isArray(order.evidenceKeys) ? order.evidenceKeys : [];
+    var items = [];
+    paid.forEach(function (e) { items.push({ key: 'paid:' + e.id, at: evidenceIso(e.paidAt) }); });
+    invoiced.forEach(function (e) { if (e.status === 'invoiced') items.push({ key: 'inv:' + e.id, at: evidenceIso(e.invoicedAt) }); });
+    ships.forEach(function (s) { items.push({ key: 'ship:' + s.id, at: evidenceIso(s.shipDate) }); });
+    var fresh = items.filter(function (x) { return seen.indexOf(x.key) === -1; });
+    if (fresh.length) {
+      res.newEvidence = true;
+      order.evidenceKeys = seen.concat(fresh.map(function (x) { return x.key; })).slice(-200);
+      var stamp = evidenceMaxIso(fresh.map(function (x) { return x.at; })) || at;
+      var days = sla[order.currentStep];
+      if (order.currentStep !== 'closed' && days != null) {
+        var due = new Date(Date.parse(stamp) + days * 86400000).toISOString();
+        if (!order.slaDueAt || typeof order.slaDueAt !== 'object') order.slaDueAt = {};
+        if (!order.slaDueAt[order.currentStep] || due > order.slaDueAt[order.currentStep]) order.slaDueAt[order.currentStep] = due;
+      }
+    }
+    var evAt = evidenceMaxIso(items.map(function (x) { return x.at; }));
+    if (evAt && evAt > (order.evidenceAt || '')) order.evidenceAt = evAt;
+
+    // 5. Deal link, only when every linked entry agrees on one live deal.
+    if (!order.dealId && linked.length) {
+      var dids = linked.map(function (e) { return e.dealId || ''; });
+      var one = dids[0];
+      if (one && dids.every(function (d) { return d === one; }) && (state.deals || []).some(function (d) { return d && d.id === one && !d.archived; })) {
+        order.dealId = one; res.dealSet = true;
+      }
+    }
+
+    res.to = order.currentStep;
+    res.changed = JSON.stringify(order) !== before;
+    if (res.changed) {
+      order.updatedAt = at; order.updatedBy = by;
+      if (!Array.isArray(state.changeLog)) state.changeLog = [];
+      var bits = [];
+      if (res.linkedNew) bits.push(res.linkedNew + ' invoice' + (res.linkedNew === 1 ? '' : 's') + ' linked');
+      if (res.from !== res.to) bits.push(ORDER_STEP_LABEL[res.from] + ' to ' + ORDER_STEP_LABEL[res.to]);
+      if (res.dealSet) bits.push('deal set');
+      state.changeLog.push({ id: makeId('chg'), at: at, who: by, by: by, source: by, action: res.from !== res.to ? 'order-step' : 'order-evidence', entityType: 'order', entityId: order.id,
+        field: 'currentStep', oldValue: res.from, newValue: res.to, evidence: EVIDENCE_SOURCE,
+        detail: 'Order evidence on ' + orderLabel(state, order) + (bits.length ? ': ' + bits.join(', ') : ': clock restarted') });
+    }
+    return res;
+  }
+
+  // Linked invoices of an order for the order view: [{ id, ref, amount, paid }].
+  function orderLinkedInvoices(state, order) {
+    return (Array.isArray(order && order.billingEntryIds) ? order.billingEntryIds : []).map(function (id) {
+      var e = (state.billingEntries || []).find(function (x) { return x && x.id === id && !x.voided; });
+      return e ? { id: e.id, ref: e.invoiceRef || e.description || e.id, amount: Number(e.amount) || 0, paid: e.status === 'paid', status: e.status } : null;
+    }).filter(Boolean);
+  }
+
+  // ---------------------------------------------------------------------
   // Nightly reconcile (issue #149, ERP-4). A safety net for what the event-driven syncs missed. Pure rules:
   // reconcileFindings reads the state (plus the Gmail thread index and watch status the Function passes in) and
   // lists drift. Clear-cut drift is fixed through the ERP-3 applyEvent path (source "reconcile"); everything else
@@ -7951,7 +8161,7 @@
   // Most auto-fixes one night may write for the new rules (issue #173). Over it the rest stay flags, so a bad rule
   // can never mass-write. Event-path fixes that existed before (stage, invoice, Gmail activity) are not capped.
   var RECONCILE_AUTOFIX_CAP = 40;
-  var RECONCILE_CAPPED_RULES = ['won_billed_no_po', 'po_without_order', 'paid_deal_open', 'sku_behind_po_line'];
+  var RECONCILE_CAPPED_RULES = ['won_billed_no_po', 'po_without_order', 'paid_deal_open', 'sku_behind_po_line', 'order_evidence_advance'];
 
   function reconcileOpenDeal(d) {
     return !!d && d.kind !== 'project' && !d.archived && !isClosedLead(d) && d.status !== 'lost' && d.stage !== 'lost';
@@ -8114,8 +8324,31 @@
         reconcileDealLabel(d) + ' was moved to ' + c.newValue + ' (' + String(c.at || '').slice(0, 10) + ') but sits on ' + (d.stage || 'no stage') + '.');
     });
 
+    // 8b. Orders follow the money (issue #180): billing entries and shipments that name a PO move its order forward.
+    // Runs before rule 9, and rule 9 sees the orders as they will be after the fix, so a fixed order is not flagged tonight.
+    var evPlan = linkOrderEvidence(state);
+    var simOrders = {};
+    var evAt = new Date(nowMs).toISOString();
+    orders.forEach(function (ord) {
+      if (!ord.poId || ord.currentStep === 'closed') return;
+      var clone = JSON.parse(JSON.stringify(ord));
+      var r = applyOrderEvidence(Object.assign({}, state, { changeLog: [] }), clone, evPlan.byOrder[ord.id] || [], { at: evAt, by: RECONCILE_ACTOR });
+      if (!r.changed) return;
+      simOrders[ord.id] = clone;
+      var bits = [];
+      if (r.from !== r.to) bits.push(ORDER_STEP_LABEL[r.from] + ' to ' + ORDER_STEP_LABEL[r.to]);
+      if (r.linkedNew) bits.push(r.linkedNew + ' invoice' + (r.linkedNew === 1 ? '' : 's') + ' linked');
+      if (r.dealSet) bits.push('deal set');
+      add('order_evidence_advance', 'Order follows the money', ord.dealId ? dealById[ord.dealId] || null : null, { keyPart: ord.id, auto: true, fix: { kind: 'orderEvidence', orderId: ord.id } },
+        orderLabel(state, ord) + (bits.length ? ': ' + bits.join(', ') : ': new payment or shipment seen') + '.');
+    });
+    evPlan.ambiguous.forEach(function (a) {
+      var be = liveBilling.find(function (x) { return x.id === a.entryId; });
+      add('order_evidence_ambiguous', 'Invoice matches more than one PO', be && be.dealId ? dealById[be.dealId] || null : null, { keyPart: a.entryId }, a.reason + '. Nothing was linked.');
+    });
+
     // 9. Orders stuck past their step limit. Today already gets a task per order (sweepOrderInvoiceTasks).
-    orderStuckItems(state, nowMs).forEach(function (s) {
+    orderStuckItems(Object.assign({}, state, { orders: (state.orders || []).map(function (x) { return x && simOrders[x.id] || x; }) }), nowMs).forEach(function (s) {
       out.push({ key: 'order_stuck:' + s.orderId + ':' + s.step, rule: 'order_stuck', label: 'Order stuck', text: s.label + ': ' + s.why, dealId: s.dealId, auto: false, fix: null, task: false });
     });
 
@@ -8181,6 +8414,12 @@
       if (!ei.created) return false;
       orderLogCreate(state, ei.order, { at: at, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, evidence: 'billing:' + e.id });
       return true;
+    }
+    if (fix.kind === 'orderEvidence') {
+      var evo = (state.orders || []).find(function (x) { return x && x.id === fix.orderId && !x.archived; });
+      if (!evo) throw new Error('The order is gone');
+      var evr = applyOrderEvidence(state, evo, linkOrderEvidence(state).byOrder[evo.id] || [], { at: at, by: RECONCILE_ACTOR });
+      return evr.changed;
     }
     if (fix.kind === 'markWon') {
       if (!deal) throw new Error('The deal is gone');
@@ -11078,6 +11317,10 @@
     ensureOrderForInvoice: ensureOrderForInvoice,
     RECONCILE_AUTOFIX_CAP: RECONCILE_AUTOFIX_CAP,
     orderTotals: orderTotals,
+    linkOrderEvidence: linkOrderEvidence,
+    applyOrderEvidence: applyOrderEvidence,
+    orderLinkedInvoices: orderLinkedInvoices,
+    evidenceNamesPo: evidenceNamesPo,
     orderPo: orderPo,
     orderLabel: orderLabel,
     orderStuckItems: orderStuckItems,

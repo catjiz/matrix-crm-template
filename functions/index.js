@@ -498,7 +498,7 @@ exports.chatSend = onRequest({ cors: false }, async (req, res) => {
   }
 });
 
-exports.patchDeals = onRequest({ cors: false }, async (req, res) => {
+exports.patchDeals = onRequest({ cors: false, memory: "512MiB" }, async (req, res) => {
   cors(res);
   if (req.method === "OPTIONS") {
     res.status(204).send("");

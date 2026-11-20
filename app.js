@@ -14239,6 +14239,15 @@
     return orderIsLate(o) ? 'Past limit by ' + Math.max(1, -days) + (days === -1 || days === 0 ? ' day' : ' days') : 'Due in ' + Math.max(0, days) + (days === 1 ? ' day' : ' days');
   }
 
+  // Invoices linked to the order by Orders follow the money (#180): ref, amount, paid or open.
+  function orderInvoicesHtml(o) {
+    var list = StuffMigrate.orderLinkedInvoices(state, o);
+    if (!list.length) return '';
+    return '<div class="order-invoices" aria-label="Linked invoices">' + list.map(function (i) {
+      return '<span class="order-inv ' + (i.paid ? 'paid' : 'open') + '">' + escapeHtml(i.ref) + ' ' + escapeHtml(formatMoney(i.amount)) + ' <em>' + (i.paid ? 'paid' : 'open') + '</em></span>';
+    }).join('') + '</div>';
+  }
+
   function orderRowHtml(o) {
     var po = StuffMigrate.orderPo(state, o);
     var t = po ? StuffMigrate.orderTotals(o, po) : null;
@@ -14247,7 +14256,7 @@
       '<div class="order-head"><strong>' + escapeHtml(customerNameFor({ customerId: o.customerId })) + '</strong> <span class="muted-note">PO ' + escapeHtml(po ? po.poNumber : '?') + '</span>' +
       (t && t.amount ? ' <span class="order-amount">' + formatMoney(t.amount) + (t.paid ? ' (' + formatMoney(t.paid) + ' paid)' : '') + '</span>' : '') +
       '<span class="order-due' + (late ? ' late' : '') + '">' + escapeHtml(StuffMigrate.ORDER_STEP_LABEL[o.currentStep] + (orderDueText(o) && o.currentStep !== 'closed' ? ': ' + orderDueText(o) : '')) + '</span></div>' +
-      orderTrackerHtml(o) +
+      orderTrackerHtml(o) + orderInvoicesHtml(o) +
       '<div class="order-actions">' + (o.dealId ? '<button type="button" class="link-btn" data-order-deal="' + escapeHtml(o.dealId) + '">Open deal</button>' : '') +
       (po ? '<button type="button" class="link-btn" data-order-po="' + escapeHtml(po.id) + '">Open PO</button>' : '') +
       '<button type="button" class="link-btn" data-push-prod-order="' + escapeHtml(o.id) + '">Push to Production</button>' +

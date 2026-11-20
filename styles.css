@@ -2823,6 +2823,11 @@ button.column-over-sla:hover, button.column-over-sla.active { background: #92400
 .order-row { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin: 8px 0; box-shadow: var(--shadow); }
 .order-row.is-late { border-color: var(--overdue); }
 .order-row.is-closed { opacity: .7; }
+.order-invoices { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 6px 0 2px; }
+.order-inv { font-size: 12px; border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; color: var(--muted, inherit); }
+.order-inv em { font-style: normal; font-weight: 600; }
+.order-inv.paid em { color: var(--ok, #1b7f3b); }
+.order-inv.open em { color: var(--overdue); }
 .order-head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; }
 .order-due { margin-left: auto; font-size: 12px; color: var(--muted); }
 .order-due.late, .late { color: var(--overdue); font-weight: 600; }
