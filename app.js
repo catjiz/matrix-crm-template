@@ -841,7 +841,115 @@
       '<span class="arr-label">Next-phase money</span>' +
       '<strong class="arr-value">' + formatMoney(t.raw) + '</strong>' +
       '<span class="arr-count">Likely ' + formatMoney(t.weighted) + ' &middot; ' + t.count + ' next phase' + (t.count === 1 ? '' : 's') + '</span>' +
-      '<span class="muted-note">Not booked yet</span></div></div>';
+      '<span class="muted-note">Not booked yet</span></div>' + quotesOutTileHtml() + '</div>';
+  }
+
+  // ---- Chase quotes (#190). Quotes out tile and the ranked list. Copy only: Matrix never sends anything. ----
+  function quotesOutTileHtml() {
+    var q = StuffMigrate.quotesOutTotals(state, todayStr());
+    var keys = ['0-7', '8-21', '22-45', '45+'];
+    var bar = '<span class="qo-bar" aria-hidden="true">' + keys.map(function (k) {
+      var b = q.buckets[k];
+      return '<span class="qo-seg qo-' + k.replace('+', 'plus') + '" style="flex:' + (b.total > 0 ? b.total : 0) + '" title="' + k + ' days: ' + escapeHtml(formatMoney(b.total)) + ' (' + b.count + ')"></span>';
+    }).join('') + '</span>';
+    return '<button type="button" class="arr-tile arr-quotesout" data-quotes-out><span class="arr-label">Quotes out</span>' +
+      '<strong class="arr-value">' + formatMoney(q.total) + '</strong>' +
+      '<span class="arr-count">Likely ' + formatMoney(q.likely) + ' &middot; ' + q.count + ' quote' + (q.count === 1 ? '' : 's') + '</span>' +
+      (q.total > 0 ? bar + '<span class="muted-note">Days waiting: 0-7, 8-21, 22-45, 45+</span>' : '<span class="muted-note">Not booked yet</span>') + '</button>';
+  }
+
+  function dealGmailThreadUrl(deal) {
+    var best = null;
+    (deal.timeline || []).forEach(function (e) {
+      if (e && e.type === 'email' && String(e.id || '').indexOf('gmail:') === 0 && e.threadUrl && (!best || String(e.at || '') >= String(best.at || ''))) best = e;
+    });
+    return best ? best.threadUrl : '';
+  }
+
+  function copyChaseText(text) {
+    var ok = function () { showToast('Nudge copied'); };
+    var fallback = function () {
+      var ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); ok(); } catch (e) { showToast('Could not copy'); }
+      document.body.removeChild(ta);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(ok, fallback); else fallback();
+  }
+
+  document.addEventListener('click', function (e) {
+    var b = e.target && e.target.closest ? e.target.closest('[data-quotes-out]') : null;
+    if (b) openChaseQuotesModal();
+  });
+
+  function openChaseQuotesModal() {
+    var m = openJobModal('<div id="chase-root"></div>', 'lg');
+    function draw() {
+      var rows = StuffMigrate.openQuotes(state, todayStr());
+      var q = StuffMigrate.quotesOutTotals(state, todayStr());
+      var html = '<div class="modal-title-row"><h2>Chase quotes</h2></div>' +
+        '<p class="muted-note">' + rows.length + ' open quote' + (rows.length === 1 ? '' : 's') + ', ' + escapeHtml(formatMoney(q.total)) + ' out. Copy the nudge, send it yourself, then tap Nudged. Matrix sends nothing.</p>';
+      if (!rows.length) html += '<p class="file-empty">No open quotes right now.</p>';
+      html += '<ul class="chase-list">';
+      rows.forEach(function (r) {
+        var d = getDeal(r.dealId);
+        var gm = d ? dealGmailThreadUrl(d) : '';
+        var due = r.nextNudgeDue <= todayStr();
+        var dots = '';
+        for (var i = 1; i <= 3; i++) dots += '<span class="chase-dot' + (i <= r.nudges ? ' on' : '') + '"></span>';
+        html += '<li class="chase-row' + (r.goingCold ? ' chase-cold' : '') + '" data-chase="' + escapeHtml(r.dealId) + '">' +
+          '<div class="chase-main"><strong class="chase-co">' + escapeHtml(r.company) + '</strong>' +
+          '<span class="chase-amt">' + escapeHtml(formatMoney(r.amount)) + (r.amountSource === 'values' ? ' <span class="muted-note">est.</span>' : '') + '</span></div>' +
+          '<div class="chase-meta"><span>Waiting ' + r.daysWaiting + ' day' + (r.daysWaiting === 1 ? '' : 's') + '</span>' +
+          '<span class="chase-dots" title="' + r.nudges + ' nudge' + (r.nudges === 1 ? '' : 's') + ' sent">' + dots + '</span>' +
+          '<span class="' + (due ? 'chase-due' : '') + '">' + (due ? 'Nudge due' : 'Next ' + escapeHtml(r.nextNudgeDue)) + '</span>' +
+          (r.goingCold ? '<span class="chase-coldnote">Gone quiet</span>' : '') + '</div>' +
+          '<div class="chase-actions"><button type="button" data-chase-copy="' + escapeHtml(r.dealId) + '">Copy nudge</button>' +
+          (gm ? '<a class="btn ghost" href="' + escapeHtml(gm) + '" target="_blank" rel="noopener">Open Gmail</a>' : '') +
+          '<button type="button" class="secondary" data-chase-nudged="' + escapeHtml(r.dealId) + '">Nudged</button>' +
+          '<button type="button" class="ghost" data-chase-open="' + escapeHtml(r.dealId) + '">Open card</button>' +
+          (r.goingCold ? '<button type="button" class="ghost" data-chase-cold="' + escapeHtml(r.dealId) + '">Move to cold</button>' : '') + '</div></li>';
+      });
+      html += '</ul><div class="modal-actions"><span class="spacer"></span><button type="button" class="ghost" data-job-cancel>Close</button></div>';
+      m.innerHTML = html;
+      var cancel = m.querySelector('[data-job-cancel]');
+      if (cancel) cancel.addEventListener('click', closeJobModal);
+      function rowFor(id) { return rows.find(function (x) { return x.dealId === id; }); }
+      m.querySelectorAll('[data-chase-copy]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var id = b.getAttribute('data-chase-copy'), r = rowFor(id), d = getDeal(id);
+          if (r && d) copyChaseText(StuffMigrate.quoteNudgeText(state, d, r.nudges + 1, r.quoteNumber));
+        });
+      });
+      m.querySelectorAll('[data-chase-nudged]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var id = b.getAttribute('data-chase-nudged');
+          var res = StuffMigrate.nudgeQuote(state, id, { at: nowIso(), by: (auth.user && auth.user.email) || currentUserName() || 'user' });
+          if (res.applied) {
+            logChange('update', 'lead', id, 'Quote nudge ' + res.nudge + ' sent. Next step ' + res.nextFollowUp);
+            save();
+            if (activeView === 'today') renderToday(); else renderApp();
+          } else showToast('Already nudged today');
+          draw();
+        });
+      });
+      m.querySelectorAll('[data-chase-open]').forEach(function (b) {
+        b.addEventListener('click', function () { closeJobModal(); openDetail(b.getAttribute('data-chase-open')); });
+      });
+      m.querySelectorAll('[data-chase-cold]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var id = b.getAttribute('data-chase-cold');
+          if (!getDeal(id)) return;
+          var moved = moveDealToStage(id, 'cold-leads');
+          if (moved) {
+            logChange('move', 'lead', id, 'Moved to cold, reason: quote went quiet');
+            save();
+            if (activeView === 'today') renderToday(); else renderApp();
+          } else showToast('Could not move it. Open the card to move it.');
+          draw();
+        });
+      });
+    }
+    draw();
   }
 
   function nextPhaseChipHtml(deal) {
@@ -5227,7 +5335,8 @@
           (activeTodayTab === 'done' ? '' : '<span class="today-age">' + escapeHtml(todayAgeText(it)) + '</span>') +
           (activeTodayTab === 'done' ? '</div>' : '</button>');
         if (activeTodayTab === 'today') {
-          html += '<div class="today-actions"><button type="button" data-today-done="' + key + '">Done</button>' +
+          html += '<div class="today-actions">' + (it.approve ? '<button type="button" data-today-approve="' + key + '">Approve</button>' : '') +
+            '<button type="button"' + (it.approve ? ' class="ghost"' : '') + ' data-today-done="' + key + '">Done</button>' +
             '<button type="button" class="ghost" data-today-snooze="' + key + '">Snooze</button></div>';
         } else if (activeTodayTab === 'snoozed') {
           html += '<div class="today-actions"><button type="button" class="ghost" data-today-back="' + key + '">Back to Today</button></div>';
@@ -5261,6 +5370,9 @@
     root.querySelectorAll('[data-today-open]').forEach(function (b) {
       b.addEventListener('click', function () { var it = find(b.getAttribute('data-today-open')); if (it) todayOpenItem(it); });
     });
+    root.querySelectorAll('[data-today-approve]').forEach(function (b) {
+      b.addEventListener('click', function () { var it = find(b.getAttribute('data-today-approve')); if (it) approveMaterialFor(it.poId); });
+    });
     root.querySelectorAll('[data-today-done]').forEach(function (b) {
       b.addEventListener('click', function () { var it = find(b.getAttribute('data-today-done')); if (it) todayMarkDone(it); });
     });
@@ -5274,7 +5386,11 @@
 
   function todayOpenItem(it) {
     if (it.kind === 'production') { openProductionView('today'); return; }
+    if (it.kind === 'quotes') { openChaseQuotesModal(); return; }
     if (it.kind === 'lead') { openDetail(it.id); return; }
+    if (it.kind === 'material') { if (getCustomerPo(it.poId)) openPoModal({ poId: it.poId }); return; }
+    if (it.kind === 'bom') { setActiveSkus(); return; }
+    if (it.kind === 'collect') { if (it.dealId && getDeal(it.dealId)) openDetail(it.dealId); else setActiveBilling(it.customerId); return; }
     if (it.dealId && getDeal(it.dealId)) { openDetail(it.dealId); return; }
     setActiveTasks();
   }
@@ -5292,6 +5408,7 @@
   function todayMarkDone(it) {
     // Production tasks are finished on the Production Today cards, never from here.
     if (it.kind === 'production') { openProductionView('today'); return; }
+    if (it.kind === 'quotes' || it.kind === 'collect' || it.kind === 'material' || it.kind === 'bom') { todayFinishDone(it); return; }
     if (it.kind === 'task') {
       var ref = resolveTaskRef(it.id);
       if (!ref) return;
@@ -11192,6 +11309,25 @@
     return (e.date || '') + ' ' + (e.description || '') + ' ' + formatCents(e.amount);
   }
 
+  // "Owed to us" (#186): open invoices by age. Read only.
+  function owedCardHtml() {
+    var r = StuffMigrate.receivables(state, todayStr());
+    var h = '<section class="owed-card"><h3>Owed to us</h3>';
+    if (!r.count) return h + '<p class="file-empty">Nobody owes you anything right now.</p></section>';
+    h += '<p class="owed-total"><strong>' + formatCents(r.total) + '</strong> <span class="muted-note">' + r.count + ' invoice' + (r.count === 1 ? '' : 's') + ', oldest ' + r.oldest + ' days</span></p><div class="bill-totals owed-buckets">';
+    ['0-30', '31-60', '61-90', '90+'].forEach(function (k) {
+      var b = r.byBucket[k];
+      h += '<span class="owed-pill' + (k === '90+' && b.count ? ' owed-old' : '') + '">' + k + ' days <strong>' + formatCents(b.total) + '</strong> (' + b.count + ')</span>';
+    });
+    h += '</div><ul class="today-list owed-list">';
+    StuffMigrate.receivablesByCustomer(state, todayStr()).forEach(function (g) {
+      h += '<li class="today-item"><button type="button" class="today-open" data-owed-customer="' + escapeHtml(g.customerId) + '" data-owed-deal="' + escapeHtml(g.dealId) + '">' +
+        '<span class="today-title">' + escapeHtml(g.customerName) + '</span><span class="today-sub">' + escapeHtml(g.refs.join(', ')) + '</span>' +
+        '<span class="today-why">' + formatCents(g.total) + ' due</span><span class="today-age">' + g.oldest + 'd</span></button></li>';
+    });
+    return h + '</ul><p class="muted-note">Paid status updates from Bank sync. If Bank sync is off, some of these may already be paid.</p></section>';
+  }
+
   function renderBilling() {
     var root = document.getElementById('billing-root');
     if (!root) return;
@@ -11199,7 +11335,7 @@
     if (billingNav.customerId) return renderBillingLedger(root, getCustomer(billingNav.customerId));
     var accounts = StuffMigrate.billingAccounts(state);
     var all = StuffMigrate.billingTotals(state.billingEntries || []);
-    var html = '<div class="page-head"><h2>Billing accounts</h2><span class="spacer"></span>' +
+    var html = owedCardHtml() + '<div class="page-head"><h2>Billing accounts</h2><span class="spacer"></span>' +
       (isAdmin() && window.MatrixCloud && window.MatrixCloud.access && window.MatrixCloud.access.bankSync ? '<button type="button" class="secondary" id="bill-bank-sync" title="Check Bank invoices and payments against Billing">Sync Bank</button> ' : '') +
       '<button type="button" id="bill-add">Add charge</button></div><p class="muted-note" id="bill-bank-result" hidden></p>' + trueMarginCardHtml() + (floorMode() ? '' : shippingToBillCardHtml()) +
       '<p class="muted-note">Pass-through charges per customer, such as shipping labels, rush fees and surcharges, from unbilled to invoiced to paid.</p>' +
@@ -11217,6 +11353,12 @@
     root.innerHTML = html;
     root.querySelector('#bill-add').addEventListener('click', function () { openBillingChargeModal({}); });
     bindShippingLabels(root, function () { renderBilling(); });
+    root.querySelectorAll('[data-owed-customer]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var d = b.getAttribute('data-owed-deal');
+        if (d && getDeal(d)) openDetail(d); else setActiveBilling(b.getAttribute('data-owed-customer'));
+      });
+    });
     var bankBtn = root.querySelector('#bill-bank-sync');
     if (bankBtn) bankBtn.addEventListener('click', function () {
       var out = root.querySelector('#bill-bank-result');
@@ -11401,7 +11543,7 @@
       logChange('update', 'billing', c.id, 'Charge ' + billingEntryText(e) + ' for ' + customerNameFor(e) + ': status ' + c.from + ' to ' + c.to +
         (c.to === 'invoiced' ? ' (invoice ' + c.invoiceRef + ')' : ''));
     });
-    if (res.changed.length) save();
+    if (res.changed.length) { StuffMigrate.closeResolvedBankTasks(state, { at: nowIso(), by: currentUserEmailOrName() }); save(); }
     if (res.skipped.length) showToast(res.changed.length + ' updated, ' + res.skipped.length + ' skipped (' + res.skipped.map(function (s) { return s.reason; }).join(', ') + ').');
     renderBilling();
     var changedIds = res.changed.map(function (c) { return c.id; });
@@ -11553,6 +11695,7 @@
           logChange('update', 'billing', e.id, 'Charge for ' + customerNameFor(e) + ': ' + res.changes.map(function (c) {
             return c.field + ' ' + (c.from === '' ? '(blank)' : c.from) + ' to ' + (c.to === '' ? '(blank)' : c.to);
           }).join('; '));
+          StuffMigrate.closeResolvedBankTasks(state, { at: o.at, by: o.by });
           save();
         }
       } else {
@@ -11560,6 +11703,7 @@
         if (add.error) { alert(add.error); return; }
         var n = add.entry;
         logChange('create', 'billing', n.id, 'Added charge ' + billingEntryText(n) + ' (' + n.category + (n.ref ? ', ref ' + n.ref : '') + ') for ' + customerNameFor(n) + ', unbilled');
+        StuffMigrate.closeResolvedBankTasks(state, { at: o.at, by: o.by });
         save();
         billingNav.customerId = n.customerId;
       }
@@ -14200,6 +14344,7 @@
         }
       });
       logChange(po ? 'update' : 'create', 'po', rec.id, (po ? 'Saved' : 'Added') + ' customer PO ' + (rec.poNumber || '(no number)') + ' with ' + rec.lines.length + ' line(s)');
+      if (!po) StuffMigrate.draftMaterialForPo(state, rec, { at: at, by: StuffMigrate.MATERIAL_AUTO_ACTOR, pickQuote: bestCurrentQuote });
       closeJobModal();
       afterJobChange();
     });
@@ -15382,13 +15527,18 @@
       html += '<div class="table-wrap"><table class="kpi-table" id="po-material-lines"><thead><tr><th>Material</th><th class="num">Qty</th><th>Vendor</th><th>Vendor PO #</th><th>Expected</th><th>Status</th></tr></thead><tbody>' +
         mls.map(function (ml) {
           var mat = getMaterial(ml.materialId), ven = getVendor(ml.vendorId);
-          return '<tr data-ml="' + escapeHtml(ml.id) + '"><td>' + escapeHtml(mat ? mat.name : 'Not picked') + '</td><td class="num">' + escapeHtml(ml.qtyNeeded === '' ? '' : String(ml.qtyNeeded) + ' ' + (ml.unit || '')) + '</td>' +
+          var sk = getSku(ml.skuId);
+          var chip = ml.status === 'draft' ? ' <span class="chip-draft muted-note">Draft</span>' : '';
+          var gap = ml.status === 'draft' && ml.why ? '<div class="muted-note">' + escapeHtml(ml.why) + '</div>' : '';
+          return '<tr data-ml="' + escapeHtml(ml.id) + '"><td>' + escapeHtml(mat ? mat.name : (sk && sk.code ? 'Not picked (' + sk.code + ')' : 'Not picked')) + chip + gap + '</td><td class="num">' + escapeHtml(ml.qtyNeeded === '' ? '' : String(ml.qtyNeeded) + ' ' + (ml.unit || '')) + '</td>' +
             '<td>' + escapeHtml(ven ? ven.name : '') + '</td><td>' + escapeHtml(ml.vendorPoNumber || '') + '</td><td>' + escapeHtml(ml.expectedAt || '') + '</td>' +
             '<td><select data-ml-status="' + escapeHtml(ml.id) + '">' + StuffMigrate.MATERIAL_LINE_STATUSES.map(function (s) {
-              return '<option value="' + s + '"' + (s === (ml.status || 'ordered') ? ' selected' : '') + '>' + (s === 'ordered' ? 'Ordered' : s === 'received' ? 'Received' : 'Cancelled') + '</option>';
+              return '<option value="' + s + '"' + (s === (ml.status || 'ordered') ? ' selected' : '') + '>' + (s === 'draft' ? 'Draft' : s === 'ordered' ? 'Ordered' : s === 'received' ? 'Received' : 'Cancelled') + '</option>';
             }).join('') + '</select></td></tr>';
         }).join('') + '</tbody></table></div>';
     } else html += '<p class="muted-note">No material ordered for this PO yet.</p>';
+    var cleanDrafts = mls.filter(StuffMigrate.isCleanDraft).length;
+    if (cleanDrafts) html += '<button type="button" id="po-approve-material">Approve material order (' + cleanDrafts + ' line' + (cleanDrafts === 1 ? '' : 's') + ')</button> ';
     html += '<button type="button" class="secondary" id="po-order-material">Order material</button><div id="po-material-draft"></div>';
     box.innerHTML = html;
 
@@ -15427,6 +15577,8 @@
         renderPoKickoff(m, po);
       });
     });
+    var ap = box.querySelector('#po-approve-material');
+    if (ap) ap.addEventListener('click', function () { if (approveMaterialFor(po.id)) renderPoKickoff(m, po); });
     box.querySelector('#po-order-material').addEventListener('click', function () { renderMaterialDraft(m, po); });
   }
 
@@ -15447,6 +15599,19 @@
       var sel = tr && tr.querySelector('[data-pl="stage"]');
       if (sel) sel.value = l.stage;
     });
+  }
+
+  // Approve a PO's clean draft material lines (same people who can open the PO and order material). Never emails a vendor.
+  function approveMaterialFor(poId) {
+    var po = getCustomerPo(poId);
+    if (!po) return 0;
+    var done = StuffMigrate.approveMaterialDraft(state, poId, { at: nowIso(), by: currentUserName() });
+    if (!done.length) { showToast('Nothing to approve on this PO.'); return 0; }
+    logChange('update', 'po', po.id, 'PO ' + (po.poNumber || '(no number)') + ' kickoff: Order material done (' + done.length + ' approved draft line(s))');
+    save();
+    renderApp();
+    showToast('Material order approved: ' + done.length + ' line(s). Nothing was sent to the vendor.');
+    return done.length;
   }
 
   function renderMaterialDraft(m, po) {

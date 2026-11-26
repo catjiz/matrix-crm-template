@@ -5558,7 +5558,7 @@
   ];
   // Kickoff columns that drive the PO lines' status (PO_LINE_STATUSES).
   var KICKOFF_LINE_STATUS = { 'in-production': 'in_production', shipped: 'shipped', closed: 'closed' };
-  var MATERIAL_LINE_STATUSES = ['ordered', 'received', 'cancelled'];
+  var MATERIAL_LINE_STATUSES = ['draft', 'ordered', 'received', 'cancelled'];
 
   function kickoffStageIds() { return KICKOFF_STAGES.map(function (s) { return s[0]; }); }
   function kickoffStageLabel(id) {
@@ -5769,6 +5769,150 @@
     });
     if (made.length) setKickoffItem(po, 'order-material', true, { at: at, by: o.by });
     return made;
+  }
+
+  // Auto-draft (issue #188). Matrix drafts the material order the moment a PO order exists. Drafts are material lines
+  // with status 'draft' (gap lines carry `why`). Nothing is ordered and nothing leaves Matrix until Approve.
+  var MATERIAL_AUTO_ACTOR = 'matrix-auto';
+
+  function materialDraftLogEntry(state, po, rec, o) {
+    state.changeLog.push({
+      id: makeId('chg'), at: o.at, who: o.by, by: o.by, source: o.by, action: 'create', entityType: 'material-line', entityId: rec.id,
+      field: null, oldValue: null, newValue: 'draft',
+      detail: 'PO ' + (po.poNumber || '(no number)') + ' material drafted' + (rec.why ? ': ' + rec.why : '')
+    });
+  }
+
+  // Save prefilled lines for a PO as drafts. o: { at, by, pickQuote }. Idempotent (prefill skips lines already there,
+  // drafts included). A stale gap draft is cancelled, never deleted, once its PO line has real material lines.
+  // Returns the new draft records.
+  function draftMaterialForPo(state, po, o) {
+    o = o || {};
+    ensureArrays(state);
+    if (!po || !po.id) return [];
+    var at = o.at || nowIso();
+    var by = o.by || MATERIAL_AUTO_ACTOR;
+    var drafts = prefillMaterialLines(state, po, { pickQuote: o.pickQuote });
+    var made = drafts.map(function (d) {
+      var rec = {
+        id: makeId('ml'), poId: po.id, lineId: d.lineId || '', skuId: d.skuId || '', materialId: d.materialId || '',
+        qtyNeeded: d.qtyNeeded === '' || d.qtyNeeded == null ? '' : Number(d.qtyNeeded), unit: d.unit || '',
+        vendorId: d.vendorId || '', vendorQuoteId: d.vendorQuoteId || '', status: 'draft', why: d.why || '',
+        vendorPoNumber: '', expectedAt: '', receivedAt: '', createdAt: at, createdBy: by, updatedAt: at
+      };
+      state.materialLines.push(rec);
+      materialDraftLogEntry(state, po, rec, { at: at, by: by });
+      return rec;
+    });
+    var withMaterial = {};
+    made.forEach(function (r) { if (r.materialId) withMaterial[r.lineId] = true; });
+    state.materialLines.forEach(function (m) {
+      if (m.poId === po.id && m.status === 'draft' && !m.materialId && m.why && withMaterial[m.lineId]) {
+        m.status = 'cancelled'; m.updatedAt = at;
+        m.why = 'Replaced by a draft from the bill of materials';
+      }
+    });
+    return made;
+  }
+
+  function isCleanDraft(m) { return m && m.status === 'draft' && m.materialId && !m.why; }
+
+  // Flip a PO's clean draft lines to ordered and tick Order material. Lines with a gap stay draft.
+  // o: { at, by }. Returns the lines that were approved. Never emails anyone.
+  function approveMaterialDraft(state, poId, o) {
+    o = o || {};
+    ensureArrays(state);
+    var po = (state.customerPos || []).find(function (p) { return p && p.id === poId; });
+    if (!po) return [];
+    var at = o.at || nowIso();
+    var flipped = state.materialLines.filter(function (m) { return m.poId === poId && isCleanDraft(m); });
+    flipped.forEach(function (m) {
+      m.status = 'ordered'; m.updatedAt = at;
+      state.changeLog.push({
+        id: makeId('chg'), at: at, who: String(o.by || ''), by: String(o.by || ''), source: 'material-approve', action: 'update', entityType: 'material-line', entityId: m.id,
+        field: 'status', oldValue: 'draft', newValue: 'ordered', detail: 'PO ' + (po.poNumber || '(no number)') + ' material order approved'
+      });
+    });
+    if (flipped.length) { setKickoffItem(po, 'order-material', true, { at: at, by: o.by }); po.updatedAt = at; }
+    return flipped;
+  }
+
+  function materialDraftLinesForPo(state, poId) {
+    return (state.materialLines || []).filter(function (m) { return m.poId === poId && m.status === 'draft'; });
+  }
+
+  // Rough cost of a PO's clean draft lines: qtyNeeded x the quote price when known. { lines, est } (est null when unknown).
+  function materialDraftEstimate(state, poId) {
+    var lines = materialDraftLinesForPo(state, poId).filter(isCleanDraft);
+    var est = null;
+    lines.forEach(function (m) {
+      var q = (state.vendorQuotes || []).find(function (x) { return x.id === m.vendorQuoteId; });
+      var price = q ? Number(q.price) : NaN, qty = Number(m.qtyNeeded);
+      if (m.vendorQuoteId && q && price > 0 && qty > 0) est = (est || 0) + qty * price;
+    });
+    return { lines: lines.length, est: est == null ? null : Math.round(est) };
+  }
+
+  // PO ids with an approve item on Today: open, has clean draft lines.
+  function posWithApproveItem(state) {
+    var out = {};
+    (state.customerPos || []).forEach(function (po) {
+      if (!po || po.status === 'closed' || po.status === 'cancelled') return;
+      if (materialDraftLinesForPo(state, po.id).some(isCleanDraft)) out[po.id] = true;
+    });
+    return out;
+  }
+
+  // Today items: Approve material order per PO, Add a bill of materials per SKU that blocks a draft.
+  function materialTodayItems(state) {
+    var items = [];
+    var skuSeen = {};
+    var approve = posWithApproveItem(state);
+    (state.customerPos || []).forEach(function (po) {
+      if (!po || po.status === 'closed' || po.status === 'cancelled') return;
+      if (approve[po.id]) {
+        var e = materialDraftEstimate(state, po.id);
+        items.push({
+          key: todayItemKey('material', po.id), kind: 'material', id: po.id, poId: po.id, dealId: null,
+          type: 'task', typeLabel: 'Material', title: 'Approve material order: PO ' + (po.poNumber || '(no number)') + ', ' + e.lines + ' line' + (e.lines === 1 ? '' : 's') +
+            (e.est != null ? ', about $' + e.est.toLocaleString('en-US') : ''),
+          company: '', stage: '', stageLabel: '', why: 'Drafted by Matrix. Nothing is sent to the vendor.', age: 0, approve: true
+        });
+      }
+      materialDraftLinesForPo(state, po.id).forEach(function (m) {
+        if (!m.why || m.materialId || !m.skuId || skuSeen[m.skuId]) return;
+        var sku = (state.skus || []).find(function (s) { return s.id === m.skuId; });
+        if (!sku || (sku.bom || []).some(function (b) { return b.materialId; })) return;
+        skuSeen[m.skuId] = true;
+        items.push({
+          key: todayItemKey('bom', m.skuId), kind: 'bom', id: m.skuId, skuId: m.skuId, poId: po.id, dealId: null,
+          type: 'task', typeLabel: 'Material', title: 'Add a bill of materials to ' + (sku.code || sku.name || 'the SKU') + ' so material can auto-order',
+          company: '', stage: '', stageLabel: '', why: 'Needed for PO ' + (po.poNumber || '(no number)'), age: 0
+        });
+      });
+    });
+    return items;
+  }
+
+  // Nightly backfill: open POs still in Received with no ordered material get a draft. Capped; a PO whose only lines are
+  // gap drafts is tried again (the SKU may have a bill of materials by now). Returns { drafted: [po], capped }.
+  function backfillMaterialDrafts(state, o) {
+    o = o || {};
+    ensureArrays(state);
+    var cap = o.cap != null ? Number(o.cap) : RECONCILE_AUTOFIX_CAP;
+    var out = { drafted: [], capped: 0 };
+    (state.customerPos || []).forEach(function (po) {
+      if (!po || !po.id || po.status === 'closed' || po.status === 'cancelled') return;
+      if (poKickoffStage(po) !== 'received') return;
+      if (poKickoffItems(po).some(function (i) { return i.id === 'order-material' && i.done; })) return;
+      var live = materialLinesForPo(state, po.id).filter(function (m) { return m.status !== 'cancelled'; });
+      if (live.some(function (m) { return m.status !== 'draft' || isCleanDraft(m); })) return;
+      if (!(po.lines || []).some(function (l) { return (l.status || 'open') !== 'closed'; })) return;
+      if (out.drafted.length >= cap) { out.capped += 1; return; }
+      var made = draftMaterialForPo(state, po, { at: o.at, by: o.by || RECONCILE_ACTOR, pickQuote: o.pickQuote });
+      if (made.length) out.drafted.push(po);
+    });
+    return out;
   }
 
   function materialLinesForPo(state, poId) {
@@ -6082,7 +6226,7 @@
     return (state.customerPos || []).filter(function (po) {
       if (poKickoffStage(po) !== 'received') return false;
       if (poKickoffItems(po).some(function (i) { return i.id === 'order-material' && i.done; })) return false;
-      if (materialLinesForPo(state, po.id).some(function (m) { return m.status !== 'cancelled'; })) return false;
+      if (materialLinesForPo(state, po.id).some(function (m) { return m.status !== 'cancelled' && (m.status !== 'draft' || isCleanDraft(m)); })) return false;
       var came = isoDayOf(po.createdAt) || isoDayOf(po.poDate);
       if (!came) return false;
       return today >= addBusinessDays(came, 1);
@@ -6097,8 +6241,8 @@
   // ---------------------------------------------------------------------
   var TODAY_QUOTE_STAGES = ['needs-quotation', 'needs-updated-quotation'];
   var TODAY_QUOTE_SLA_DAYS = 3;
-  var TODAY_TYPE_RANK = { inbound: 0, followup: 1, quote: 2, task: 3, rotting: 4 };
-  var TODAY_TYPE_LABEL = { inbound: 'New inbound', followup: 'Follow-up', quote: 'Quote', task: 'Task', rotting: 'Idle' };
+  var TODAY_TYPE_RANK = { inbound: 0, followup: 1, collect: 1.5, quote: 2, task: 3, rotting: 4 };
+  var TODAY_TYPE_LABEL = { inbound: 'New inbound', followup: 'Follow-up', quote: 'Quote', task: 'Task', rotting: 'Idle', collect: 'Collect' };
 
   // ---------------------------------------------------------------------
   // Global search and quick log (issue #60). Pure, so it can be tested in node.
@@ -6277,6 +6421,215 @@
     return { entry: e, nextSet: nextSet };
   }
 
+  // ---------------------------------------------------------------------
+  // Receivables (#186): money owed to us, from invoiced billingEntries. Read only; never changes state.
+  // ---------------------------------------------------------------------
+  function receivableBucket(days) { return days <= 30 ? '0-30' : days <= 60 ? '31-60' : days <= 90 ? '61-90' : '90+'; }
+
+  function receivables(state, todayStr) {
+    var today = isoDayOf(todayStr);
+    var rows = [];
+    var byBucket = { '0-30': { total: 0, count: 0 }, '31-60': { total: 0, count: 0 }, '61-90': { total: 0, count: 0 }, '90+': { total: 0, count: 0 } };
+    var total = 0;
+    (state.billingEntries || []).forEach(function (e) {
+      if (!e || e.status !== 'invoiced' || e.voided === true) return;
+      var owed = Math.round(((Number(e.amount) || 0) - (Number(e.paidAmount) || 0)) * 100) / 100;
+      if (!(owed > 0)) return;
+      var at = isoDayOf(e.invoicedAt) || isoDayOf(e.date);
+      var age = at && today ? Math.max(0, daysBetween(at, today)) : 0;
+      var c = (state.customers || []).find(function (x) { return x && x.id === e.customerId; });
+      var b = receivableBucket(age);
+      rows.push({
+        id: e.id, customerId: e.customerId, customerName: c ? c.name : (e.customerId || ''), dealId: e.dealId || '',
+        invoiceRef: e.invoiceRef || '', invoicedAt: at || '', amount: Number(e.amount) || 0, paidAmount: Number(e.paidAmount) || 0,
+        owed: owed, due: e.dueDate || '', ageDays: age, bucket: b
+      });
+      byBucket[b].total = Math.round((byBucket[b].total + owed) * 100) / 100;
+      byBucket[b].count += 1;
+      total = Math.round((total + owed) * 100) / 100;
+    });
+    rows.sort(function (a, b) { return (b.ageDays - a.ageDays) || String(b.due).localeCompare(String(a.due)); });
+    return { rows: rows, total: total, count: rows.length, byBucket: byBucket, oldest: rows.length ? rows[0].ageDays : 0 };
+  }
+
+  // One entry per customer: owed total, oldest age, invoice refs, and a deal to open (the oldest invoice's).
+  function receivablesByCustomer(state, todayStr) {
+    var r = receivables(state, todayStr);
+    var by = {};
+    var order = [];
+    r.rows.forEach(function (row) {
+      var g = by[row.customerId];
+      if (!g) { g = by[row.customerId] = { customerId: row.customerId, customerName: row.customerName, total: 0, count: 0, oldest: row.ageDays, dealId: '', refs: [] }; order.push(g); }
+      g.total = Math.round((g.total + row.owed) * 100) / 100;
+      g.count += 1;
+      if (!g.dealId && row.dealId) g.dealId = row.dealId;
+      if (row.invoiceRef) g.refs.push(row.invoiceRef);
+    });
+    return order.sort(function (a, b) { return (b.oldest - a.oldest) || (b.total - a.total); });
+  }
+
+  // Today items: one per customer whose oldest open invoice is 30+ days old.
+  function receivablesTodayItems(state, todayStr) {
+    return receivablesByCustomer(state, todayStr).filter(function (g) { return g.oldest >= 30; }).map(function (g) {
+      var amt = '$' + Math.round(g.total).toLocaleString('en-US');
+      return {
+        key: todayItemKey('collect', g.customerId), kind: 'collect', id: g.customerId, customerId: g.customerId, dealId: g.dealId || null,
+        type: 'collect', typeLabel: TODAY_TYPE_LABEL.collect, title: 'Collect ' + amt + ' from ' + g.customerName + ' (' + g.oldest + ' days)',
+        company: '', stage: '', stageLabel: '', why: g.count + ' open invoice' + (g.count === 1 ? '' : 's') + ', oldest ' + g.oldest + ' days', age: g.oldest
+      };
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Chase quotes (issue #190). One ranked list of open quotes instead of a Today row per lead.
+  // Matrix never sends anything: nudge text is copied by hand, "Nudged" only records that it happened.
+  // ---------------------------------------------------------------------
+  var QUOTE_CHASE_STAGES = ['design-prototyping-quote-sent', 'follow-up-negotiation'];
+  var QUOTE_COLD_NUDGES = 3;
+  // Business days to the next nudge, by how many nudges have been sent so far.
+  var QUOTE_NUDGE_CADENCE = { 1: 3, 2: 7, 3: 14 };
+  // Keep the wording here. {first} {company} {number} {title}. Plain text, no em dashes.
+  var QUOTE_NUDGE_TEMPLATES = [
+    'Hi {first}, just checking in on quote {number} for {title}. Happy to answer any questions or adjust anything. Want me to get this started for you? Thanks',
+    'Hi {first}, following up on quote {number} for {title}. Is there anything holding it up on your side, like price, timing or specs? I am glad to help. Thanks',
+    'Hi {first}, last check on quote {number} for {title}. If the timing is not right, no problem, just tell me when to circle back. Thanks'
+  ];
+
+  function quoteNudgeText(state, deal, nudgeNumber, quoteNumber) {
+    var n = Math.min(Math.max(Number(nudgeNumber) || 1, 1), QUOTE_NUDGE_TEMPLATES.length);
+    var contact = null;
+    if (deal && deal.primaryContactId) contact = ((state && state.contacts) || []).find(function (c) { return c && c.id === deal.primaryContactId; }) || null;
+    var first = String((contact && contact.name) || (deal && deal.contactName) || '').trim().split(/\s+/)[0] || 'there';
+    var title = String((deal && (deal.title || deal.company)) || 'your project').trim();
+    var vals = { first: first, company: String((deal && deal.company) || '').trim(), number: String(quoteNumber || '').trim() || '(no number)', title: title };
+    return QUOTE_NUDGE_TEMPLATES[n - 1].replace(/\{(first|company|number|title)\}/g, function (m, k) { return vals[k]; });
+  }
+
+  function quoteMs(v) { var t = Date.parse(v || ''); return isNaN(t) ? null : t; }
+
+  // Sent quotes on a lead: [{ total, number, at }], newest first.
+  function sentQuotesOf(state, deal) {
+    var out = [];
+    (Array.isArray(deal.pendingCustomerQuotes) ? deal.pendingCustomerQuotes : []).forEach(function (h) {
+      var q = (h && h.quote) || {};
+      if (!(h && (h.sentAt || q.sentAt || q.status === 'sent' || q.status === 'accepted'))) return;
+      out.push({ total: num(q.total != null ? q.total : q.amount) || 0, number: q.number || '', at: h.sentAt || q.sentAt || h.addedAt || q.date || '' });
+    });
+    ((state && state.customerQuotes) || []).forEach(function (q) {
+      if (!q || q.dealId !== deal.id || (q.status !== 'sent' && q.status !== 'accepted')) return;
+      var x = q.extra || {};
+      var total = num(q.total != null ? q.total : x.total);
+      if (total == null && Array.isArray(q.lines)) total = q.lines.reduce(function (a, l) { return a + (num(l.amount) || (num(l.unitPrice) || 0) * (num(l.qty) || 0)); }, 0);
+      out.push({ total: total || 0, number: q.number || '', at: q.sentAt || q.createdAt || x.date || '' });
+    });
+    return out.sort(function (a, b) { return (quoteMs(b.at) || 0) - (quoteMs(a.at) || 0); });
+  }
+
+  function isNudgeEntry(e) { return !!e && (e.type === 'quote-nudge' || (e.type === 'event' && e.eventType === 'followup_sent')); }
+
+  // One row per open quote lead. todayIso: YYYY-MM-DD.
+  function openQuotes(state, todayIso) {
+    var rows = [];
+    var cold = coldStages(state);
+    var todayMs = quoteMs(todayIso + 'T00:00:00Z');
+    (state.deals || []).forEach(function (d) {
+      if (!d || d.kind === 'project' || d.type === 'internal' || d.status !== 'open') return;
+      if (cold.indexOf(d.stage) !== -1 || d.stage === 'lost' || EVENT_WON_STAGES.indexOf(d.stage) !== -1 || KPI_WON_STAGES.indexOf(d.stage) !== -1) return;
+      var sent = quoteSentState(state, d) === 'sent';
+      if (QUOTE_CHASE_STAGES.indexOf(d.stage) === -1 && !(sent && EVENT_STAGE_ORDER.indexOf(d.stage) !== -1 && d.stage !== 'invoicing')) return;
+      var quotes = sentQuotesOf(state, d);
+      var amount = quotes.reduce(function (a, q) { return a + q.total; }, 0), source = 'quote';
+      if (!(amount > 0)) {
+        var v = d.values || {};
+        amount = (Number(v.designDfm) || 0) + (Number(v.prototyping) || 0) + (Number(v.tooling) || 0);
+        source = 'values';
+      }
+      var newest = quotes[0] || null;
+      var sentAt = newest ? newest.at : '';
+      var starts = [sentAt, d.waitingSince, d.stageEnteredAt].map(quoteMs).filter(function (t) { return t != null; });
+      var startMs = starts.length ? Math.max.apply(null, starts) : null;
+      var daysWaiting = startMs == null ? 0 : Math.max(0, Math.round((todayMs - quoteMs(isoDayOf(new Date(startMs).toISOString()) + 'T00:00:00Z')) / 86400000));
+      var sinceMs = quoteMs(sentAt) != null ? quoteMs(sentAt) : startMs;
+      var nudgeAts = (d.timeline || []).filter(function (e) { return isNudgeEntry(e) && (sinceMs == null || (quoteMs(e.at) || 0) >= sinceMs); }).map(function (e) { return e.at; }).sort();
+      var lastNudgeAt = nudgeAts.length ? nudgeAts[nudgeAts.length - 1] : '';
+      var replied = false;
+      if (lastNudgeAt) {
+        var ln = quoteMs(lastNudgeAt);
+        replied = (d.timeline || []).some(function (e) { return e && e.type === 'email' && e.direction === 'inbound' && (quoteMs(e.at) || 0) > ln; }) ||
+          (replyOwnerIsUs(d.nextReplyOwner) && (quoteMs(d.waitingSince) || 0) > ln);
+      }
+      var idle = arrDaysIdle(d, todayMs);
+      var lastAct = quoteMs(d.lastActivityAt);
+      var recent = lastAct != null && Math.floor((todayMs - lastAct) / 86400000) < ARR_STALE_DAYS;
+      var goingCold = !d.arrPinned && ((nudgeAts.length >= QUOTE_COLD_NUDGES && !replied) || (idle >= ARR_STALE_DAYS && !recent && daysWaiting >= ARR_STALE_DAYS));
+      rows.push({
+        dealId: d.id, company: d.company || d.title || 'Untitled', stage: d.stage, amount: Math.round(amount * 100) / 100, amountSource: source,
+        quoteNumber: newest ? newest.number : '', sentAt: sentAt, daysWaiting: daysWaiting, nudges: nudgeAts.length, lastNudgeAt: lastNudgeAt,
+        nextNudgeDue: isoDayOf(d.nextFollowUp) || todayIso, replyOwner: d.nextReplyOwner || '', goingCold: goingCold
+      });
+    });
+    rows.sort(function (a, b) {
+      var ad = a.nextNudgeDue <= todayIso ? 0 : 1, bd = b.nextNudgeDue <= todayIso ? 0 : 1;
+      return (ad - bd) || (b.amount - a.amount);
+    });
+    return rows;
+  }
+
+  function quotesOutTotals(state, todayIso) {
+    var rows = openQuotes(state, todayIso);
+    var out = { count: rows.length, total: 0, likely: 0, buckets: { '0-7': { count: 0, total: 0 }, '8-21': { count: 0, total: 0 }, '22-45': { count: 0, total: 0 }, '45+': { count: 0, total: 0 } } };
+    rows.forEach(function (r) {
+      out.total += r.amount;
+      var p = stageProbability(state, r.stage);
+      if (p == null) p = KPI_DEFAULT_PROBABILITY['design-prototyping-quote-sent'];
+      if (!r.goingCold) out.likely += r.amount * p / 100;
+      var k = r.goingCold || r.daysWaiting > 45 ? '45+' : r.daysWaiting <= 7 ? '0-7' : r.daysWaiting <= 21 ? '8-21' : '22-45';
+      out.buckets[k].count += 1; out.buckets[k].total += r.amount;
+    });
+    out.total = Math.round(out.total); out.likely = Math.round(out.likely);
+    Object.keys(out.buckets).forEach(function (k) { out.buckets[k].total = Math.round(out.buckets[k].total); });
+    return out;
+  }
+
+  // Sets nextFollowUp by cadence after nudge n; never pulls a later date earlier.
+  function advanceQuoteCadence(deal, n, at) {
+    var due = addBusinessDays(at, QUOTE_NUDGE_CADENCE[Math.min(Math.max(n, 1), 3)]);
+    var cur = isoDayOf(deal.nextFollowUp);
+    if (!cur || cur < due) deal.nextFollowUp = due;
+    return deal.nextFollowUp;
+  }
+
+  // Records one nudge. o: { at, by, note }. Returns { applied, nudge, nextFollowUp }; applied is false on a same-day repeat.
+  function nudgeQuote(state, dealId, o) {
+    o = o || {};
+    var deal = (state.deals || []).find(function (d) { return d && d.id === dealId; });
+    if (!deal) return { applied: false, error: 'Lead not found' };
+    var at = o.at || nowIso();
+    var day = isoDayOf(at);
+    if (!Array.isArray(deal.timeline)) deal.timeline = [];
+    var row = openQuotes(state, day).find(function (r) { return r.dealId === dealId; });
+    var sinceMs = row && row.sentAt ? quoteMs(row.sentAt) : null;
+    var prior = deal.timeline.filter(function (e) { return isNudgeEntry(e) && (sinceMs == null || (quoteMs(e.at) || 0) >= sinceMs); });
+    if (prior.some(function (e) { return isoDayOf(e.at) === day; })) return { applied: false, nudge: prior.length, nextFollowUp: deal.nextFollowUp || '' };
+    var n = prior.length + 1;
+    deal.timeline.push({ id: makeId('tl'), type: 'quote-nudge', text: 'Nudge ' + n + ' sent' + (o.note ? ': ' + String(o.note).slice(0, 200) : ''), at: at, source: String(o.by || 'human') });
+    advanceQuoteCadence(deal, n, at);
+    deal.lastActivityAt = at;
+    deal.nextReplyOwner = 'customer';
+    deal.waitingSince = at;
+    deal.updatedAt = at;
+    return { applied: true, nudge: n, nextFollowUp: deal.nextFollowUp || '' };
+  }
+
+  // Called by applyEvent for followup_sent (its timeline entry is already pushed) so the list moves by itself.
+  function quoteFollowupEvent(state, deal, at) {
+    var row = openQuotes(state, isoDayOf(at)).find(function (r) { return r.dealId === deal.id; });
+    if (!row) return;
+    advanceQuoteCadence(deal, row.nudges, at);
+    deal.nextReplyOwner = 'customer';
+    deal.waitingSince = at;
+  }
+
   function todayItemKey(kind, id) { return kind + ':' + id; }
 
   function todayAddDays(ymd, n) { return new Date((dayNum(ymd) + n) * 86400000).toISOString().slice(0, 10); }
@@ -6293,6 +6646,9 @@
     var label = o.stageLabel || function (s) { return s; };
     var titleOf = o.cardTitle || function (c) { return c.title || c.company || 'Untitled'; };
     var items = [];
+    var chase = openQuotes(Object.assign({}, state, { deals: (o.cards || []).filter(function (c) { return c && c.kind !== 'project'; }) }), today);
+    var chaseIds = {};
+    chase.forEach(function (r) { chaseIds[r.dealId] = true; });
     (o.cards || []).forEach(function (c) {
       if (!c || !c.stage || terminal.indexOf(c.stage) !== -1 || cold.indexOf(c.stage) !== -1) return;
       var isLead = c.kind !== 'project';
@@ -6304,11 +6660,12 @@
           reasons.push({ type: 'inbound', text: 'New inbound lead', age: (nowMs - made) / 86400000 });
         }
       }
-      if (next && next <= today) {
+      var inChase = isLead && !!chaseIds[c.id];
+      if (next && next <= today && !inChase) {
         var overdue = daysBetween(next, today);
         reasons.push({ type: 'followup', text: overdue > 0 ? 'Next step overdue by ' + overdue + ' day' + (overdue === 1 ? '' : 's') : 'Next step due today', age: overdue });
       }
-      if (isLead && TODAY_QUOTE_STAGES.indexOf(c.stage) !== -1) {
+      if (isLead && !inChase && TODAY_QUOTE_STAGES.indexOf(c.stage) !== -1) {
         var entered = isoDayOf(c.stageEnteredAt || c.updatedAt || c.createdAt);
         var inStage = entered ? daysBetween(entered, today) : 0;
         if (inStage >= TODAY_QUOTE_SLA_DAYS) reasons.push({ type: 'quote', text: 'Quote waiting ' + inStage + ' days (SLA ' + TODAY_QUOTE_SLA_DAYS + ')', age: inStage });
@@ -6316,7 +6673,8 @@
       var lastMs = c.lastActivityAt ? Date.parse(c.lastActivityAt) : NaN;
       var idle = isNaN(lastMs) ? Infinity : Math.floor((nowMs - lastMs) / 86400000);
       var threshold = stageIdleDays(state, c.stage, o.rotDays || 14);
-      if (idle >= threshold) {
+      // Leads in the Chase list are covered by the Chase and cold items, so no Idle row for them.
+      if (idle >= threshold && !inChase) {
         reasons.push({ type: 'rotting', text: idle === Infinity ? 'Idle ' + threshold + '+ days' : 'Idle ' + idle + ' day' + (idle === 1 ? '' : 's'), age: idle === Infinity ? threshold : idle });
       }
       if (!reasons.length) return;
@@ -6328,8 +6686,29 @@
         why: reasons.map(function (r) { return r.text; }).join('. '), age: reasons[0].age
       });
     });
+    // Chase quotes (#190): one item for all quotes due a nudge, one for quotes that look cold.
+    var due = chase.filter(function (r) { return r.nextNudgeDue <= today; });
+    if (due.length) {
+      var dueTotal = Math.round(due.reduce(function (a, r) { return a + r.amount; }, 0));
+      items.push({
+        key: todayItemKey('quotes', 'chase'), kind: 'quotes', id: 'chase', type: 'quote', typeLabel: TODAY_TYPE_LABEL.quote,
+        title: 'Chase ' + due.length + ' quote' + (due.length === 1 ? '' : 's') + ', about $' + dueTotal.toLocaleString('en-US') + ' waiting',
+        company: '', stage: '', stageLabel: '', why: 'Ranked list with a ready nudge for each', age: Math.max.apply(null, due.map(function (r) { return r.daysWaiting; }))
+      });
+    }
+    var coldRows = chase.filter(function (r) { return r.goingCold; });
+    if (coldRows.length) {
+      items.push({
+        key: todayItemKey('quotes', 'cold'), kind: 'quotes', id: 'cold', type: 'quote', typeLabel: TODAY_TYPE_LABEL.quote,
+        title: coldRows.length + ' quote' + (coldRows.length === 1 ? '' : 's') + ' look cold, review',
+        company: '', stage: '', stageLabel: '', why: 'No reply for a long time. Move to cold is one tap.', age: Math.max.apply(null, coldRows.map(function (r) { return r.daysWaiting; }))
+      });
+    }
+    // Money owed 30+ days: one item per customer, computed (no task docs).
+    receivablesTodayItems(state, today).forEach(function (it) { items.push(it); });
+    materialTodayItems(state).forEach(function (it) { items.push(it); });
     var leadItemIds = {};
-    items.forEach(function (it) { leadItemIds[it.id] = true; });
+    items.forEach(function (it) { if (it.kind !== 'collect' && it.kind !== 'material' && it.kind !== 'bom' && it.kind !== 'quotes') leadItemIds[it.id] = true; });
     (o.tasks || []).forEach(function (t) {
       if (!t || t.done) return;
       // Auto tasks made from a lead's next step or quote stage are the lead item already.
@@ -6764,6 +7143,7 @@
       summary.updated.push({ index: i, id: existing.id, key: key, changes: changes });
       logs.push({ id: existing.id, detail: 'Charge updated: ' + changes.map(function (x) { return x.field + ' ' + x.from + ' to ' + x.to; }).join(', ') });
     });
+    if (!opts.dryRun && logs.length) closeResolvedBankTasks(state, { at: at, by: by });
     if (!opts.dryRun && logs.length) {
       var actedFor = opts.actedFor ? String(opts.actedFor).toLowerCase() : null;
       logs.forEach(function (l) {
@@ -7201,6 +7581,7 @@
     deal.eventKeys = (Array.isArray(deal.eventKeys) ? deal.eventKeys : []).concat([key]).slice(-EVENT_KEYS_CAP);
     deal.updatedAt = now;
     if (rule.activity) deal.lastActivityAt = now;
+    if (ev.type === 'followup_sent') quoteFollowupEvent(state, deal, when);
     else if (ev.type === 'note' && botId === RECONCILE_ACTOR && typeof payload.activityAt === 'string' && !isNaN(Date.parse(payload.activityAt))) {
       // Nightly reconcile (ERP-4): last activity is the time of the newest email, and never moves backward.
       var actMs = Date.parse(payload.activityAt);
@@ -7526,7 +7907,10 @@
     if (!order && po && ev.type === 'po_received') {
       var made = ensureOrderForPo(state, po, { deal: deal, at: c.at, by: c.by, source: c.botId, evidenceId: evd.key });
       order = made.order;
-      if (made.created) orderLogCreate(state, order, { at: c.at, by: c.by, source: c.botId, evidence: evd.key });
+      if (made.created) {
+        orderLogCreate(state, order, { at: c.at, by: c.by, source: c.botId, evidence: evd.key });
+        draftMaterialForPo(state, po, { at: c.at, by: MATERIAL_AUTO_ACTOR });
+      }
     }
     // A deal with no order yet (before the backfill) is normal and silent; naming a PO that is not found is worth a warning.
     if (!order) { if (asked) warnings.push('no order for ' + String(payload.orderId || payload.poId || 'PO ' + payload.poNumber) + ': no matching customer PO record'); return null; }
@@ -7536,6 +7920,7 @@
     }, { po: orderPo(state, order), sla: orderSlaMap(state) });
     res.warnings.forEach(function (w) { warnings.push(w); });
     if (res.status === 'applied') {
+      if (res.moved) closeStaleOrderTasks(state, { at: c.at, by: c.by });
       state.changeLog.push({
         id: makeId('chg'), at: c.at, who: c.by, by: c.by, actedFor: c.actedFor || null, source: c.botId, action: res.moved ? 'order-step' : 'order-event', entityType: 'order', entityId: order.id,
         field: 'currentStep', oldValue: res.from, newValue: res.to, evidence: evd.key,
@@ -7615,8 +8000,55 @@
         field: null, oldValue: null, newValue: t2.title, detail: 'Today task: ' + s.why + ' (' + s.label + ')'
       });
     });
+    if (added.length) closeStaleOrderTasks(state, { at: at, by: o.by || 'orders' }); // no two stuck tasks for one order
     if (added.length && state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
     return added;
+  }
+
+  // Closes open order tasks (source orders) that no longer apply: an Order stuck task once the order moved on, closed,
+  // was archived or got more time from new evidence; an Invoice task once the order is invoiced (or past shipped), closed
+  // or archived. Never deletes: done, completedAt and autoClosed, one changeLog entry each. Pure and idempotent.
+  // o: { at, by }. Returns { closed: [taskIds] }.
+  function closeStaleOrderTasks(state, o) {
+    o = o || {};
+    ensureArrays(state);
+    var res = { closed: [] };
+    if (!Array.isArray(state.tasks) || !state.tasks.length) return res;
+    var at = o.at || nowIso(), by = o.by || 'orders';
+    var byId = {};
+    (state.orders || []).forEach(function (x) { if (x && x.id) byId[x.id] = x; });
+    var stuck = {};
+    orderStuckItems(state, Date.parse(at)).forEach(function (s) { stuck[s.orderId + ':' + s.step] = true; });
+    state.tasks.forEach(function (t) {
+      if (!t || t.done || t.source !== 'orders' || typeof t.orderKey !== 'string') return;
+      var parts = t.orderKey.split(':');
+      var reason = null;
+      if (parts[0] === 'order-stuck' && parts.length >= 3) {
+        var step = parts[parts.length - 1], id = parts.slice(1, -1).join(':'), ord = byId[id];
+        if (!ord) reason = 'order is gone';
+        else if (ord.archived) reason = orderLabel(state, ord) + ' is archived';
+        else if (ord.currentStep === 'closed') reason = orderLabel(state, ord) + ' is closed';
+        else if (ord.currentStep !== step) reason = orderLabel(state, ord) + ' moved to ' + (ORDER_STEP_LABEL[ord.currentStep] || ord.currentStep);
+        else if (!stuck[id + ':' + step]) reason = orderLabel(state, ord) + ' is no longer past its ' + (ORDER_STEP_LABEL[step] || step).toLowerCase() + ' limit';
+      } else if (parts[0] === 'order-invoice' && parts.length >= 2) {
+        var oid = parts.slice(1).join(':'), od = byId[oid];
+        if (!od) reason = 'order is gone';
+        else if (od.archived) reason = orderLabel(state, od) + ' is archived';
+        else if (od.currentStep === 'closed') reason = orderLabel(state, od) + ' is closed';
+        else if (od.flow && od.flow.invoiced) reason = orderLabel(state, od) + ' is invoiced';
+        else if (orderStepRank(od.currentStep) > orderStepRank('shipped')) reason = orderLabel(state, od) + ' moved to ' + (ORDER_STEP_LABEL[od.currentStep] || od.currentStep);
+      }
+      if (!reason) return;
+      t.done = true; t.completedAt = at;
+      t.autoClosed = { at: at, by: by, reason: reason };
+      state.changeLog.push({
+        id: makeId('chg'), at: at, who: by, by: by, source: 'orders', action: 'update', entityType: 'task', entityId: t.id,
+        field: 'done', oldValue: false, newValue: true, detail: 'Order task closed: ' + reason
+      });
+      res.closed.push(t.id);
+    });
+    if (res.closed.length && state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return res;
   }
 
   // Backfill orders from existing customer POs. Dry run by default: returns a report and changes nothing.
@@ -7939,8 +8371,48 @@
       state.tasks.push(t);
       log('task', t.id, 'create', 'Review task for Bank invoice ' + u.invoice, u.invoice);
     });
+    closeResolvedBankTasks(state, { at: at, by: BANK_ACTOR });
     if (state.changeLog.length > ENRICH_LOG_CAP) state.changeLog = state.changeLog.slice(state.changeLog.length - ENRICH_LOG_CAP);
     return counts;
+  }
+
+  // Closes open Bank review tasks (source reconcile, rule bank_unmatched) once a live billing entry with a customer holds
+  // that invoice. The "Canceled in Bank but Matrix has a payment" conflict stays open: it needs a human. Never deletes:
+  // done, completedAt, drift.status resolved and autoClosed, one changeLog entry each. Pure and idempotent.
+  // o: { at, by }. Returns { closed: [taskIds] }.
+  var BANK_CONFLICT_TEXT = 'Canceled in Bank but Matrix has a payment';
+  function closeResolvedBankTasks(state, o) {
+    o = o || {};
+    ensureArrays(state);
+    var res = { closed: [] };
+    if (!Array.isArray(state.tasks) || !state.tasks.length) return res;
+    var at = o.at || nowIso(), by = o.by || 'bank-sync';
+    state.tasks.forEach(function (t) {
+      if (!t || t.done || t.source !== 'reconcile' || !t.drift || t.drift.rule !== 'bank_unmatched') return;
+      var dk = String(t.driftKey || '');
+      if (dk.indexOf('bank_unmatched:') !== 0) return;
+      if (String(t.title || '').indexOf(BANK_CONFLICT_TEXT) !== -1) return;
+      var key = dk.slice('bank_unmatched:'.length);
+      if (!key) return;
+      var hit = (state.billingEntries || []).filter(function (e) {
+        if (!e || e.voided || !e.customerId) return false;
+        return bankEntryRef(e) === key || String(e.externalId || '').toLowerCase().indexOf('bank:' + key + ':') === 0;
+      })[0];
+      if (!hit) return;
+      var cu = (state.customers || []).find(function (c) { return c && c.id === hit.customerId; });
+      var inv = String(hit.bankInvoiceId || hit.invoiceRef || key);
+      var reason = 'invoice ' + inv + ' is on ' + (cu && cu.name ? cu.name : hit.customerId) + ' in Billing';
+      t.done = true; t.completedAt = at;
+      t.drift.status = 'resolved';
+      t.autoClosed = { at: at, by: by, reason: reason };
+      state.changeLog.push({
+        id: makeId('chg'), at: at, who: by, by: by, source: 'bank-sync', action: 'update', entityType: 'task', entityId: t.id,
+        field: 'done', oldValue: false, newValue: true, detail: 'Bank task closed: ' + reason
+      });
+      res.closed.push(t.id);
+    });
+    if (res.closed.length && state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
+    return res;
   }
 
   function runBankSync(state, invoices, bankCustomers, o) {
@@ -8380,8 +8852,8 @@
     return body;
   }
 
-  function reconcileDigestText(autoFixed, needsReview) {
-    return autoFixed + ' auto-fixed, ' + needsReview + ' need a look';
+  function reconcileDigestText(autoFixed, needsReview, closedOrderTasks) {
+    return autoFixed + ' auto-fixed, ' + needsReview + ' need a look' + (closedOrderTasks > 0 ? ', ' + closedOrderTasks + ' order task' + (closedOrderTasks === 1 ? '' : 's') + ' cleared' : '');
   }
 
   function reconcileDriftTask(f, at, date) {
@@ -8405,6 +8877,7 @@
       if (!eo.created) return false;
       eo.order.updatedBy = RECONCILE_ACTOR;
       orderLogCreate(state, eo.order, { at: at, by: RECONCILE_ACTOR, source: RECONCILE_ACTOR, evidence: 'po:' + po.id });
+      draftMaterialForPo(state, po, { at: at, by: MATERIAL_AUTO_ACTOR });
       return true;
     }
     if (fix.kind === 'ensureOrderForInvoice') {
@@ -8419,6 +8892,7 @@
       var evo = (state.orders || []).find(function (x) { return x && x.id === fix.orderId && !x.archived; });
       if (!evo) throw new Error('The order is gone');
       var evr = applyOrderEvidence(state, evo, linkOrderEvidence(state).byOrder[evo.id] || [], { at: at, by: RECONCILE_ACTOR });
+      if (evr.changed) closeStaleOrderTasks(state, { at: at, by: RECONCILE_ACTOR });
       return evr.changed;
     }
     if (fix.kind === 'markWon') {
@@ -8527,8 +9001,14 @@
       }
     });
     out.capped = capped; out.closedTasks = closedTasks;
+    var back = backfillMaterialDrafts(state, { at: at, by: MATERIAL_AUTO_ACTOR, cap: cap });
+    // Drafts are counted in byRule only; they are not auto-fixes of drift, so the auto-fix count, cap and digest stay as they were.
+    back.drafted.forEach(function () { count('material_autodraft'); });
+    out.materialDrafted = back.drafted.length; out.materialDraftCapped = back.capped;
+    out.closedOrderTasks = closeStaleOrderTasks(state, { at: at, by: RECONCILE_ACTOR }).closed.length;
+    out.closedBankTasks = closeResolvedBankTasks(state, { at: at, by: RECONCILE_ACTOR }).closed.length;
     if (res.findings.some(function (f) { return f.rule === 'order_stuck'; })) sweepOrderInvoiceTasks(state, { by: RECONCILE_ACTOR, nowMs: Date.parse(at) });
-    out.digest = reconcileDigestText(out.autoFixed, out.needsReview) + (capped ? ' (auto-fix cap of ' + cap + ' reached, ' + capped + ' left as flags)' : '');
+    out.digest = reconcileDigestText(out.autoFixed, out.needsReview, out.closedOrderTasks) + (capped ? ' (auto-fix cap of ' + cap + ' reached, ' + capped + ' left as flags)' : '');
     if (!state.settings || typeof state.settings !== 'object') state.settings = {};
     state.settings.reconcileDigest = { date: date, at: at, text: out.digest, autoFixed: out.autoFixed, needsReview: out.needsReview };
     if (state.changeLog.length > 500) state.changeLog = state.changeLog.slice(-500);
@@ -8581,7 +9061,7 @@
           var po2 = (state.customerPos || []).find(function (p) { return p && p.id === fix.poId; });
           if (!po2) return { ok: false, error: 'The PO is gone' };
           var eo = ensureOrderForPo(state, po2, { at: at, by: by, source: RECONCILE_ACTOR, step: 'po_received' });
-          if (eo.created) orderLogCreate(state, eo.order, { at: at, by: by, source: RECONCILE_ACTOR });
+          if (eo.created) { orderLogCreate(state, eo.order, { at: at, by: by, source: RECONCILE_ACTOR }); draftMaterialForPo(state, po2, { at: at, by: MATERIAL_AUTO_ACTOR }); }
         }
       } catch (e) {
         return { ok: false, error: e && e.message ? e.message : String(e) };
@@ -11210,8 +11690,22 @@
     poLinesByDue: poLinesByDue,
     prefillMaterialLines: prefillMaterialLines,
     orderMaterialForPo: orderMaterialForPo,
+    draftMaterialForPo: draftMaterialForPo,
+    approveMaterialDraft: approveMaterialDraft,
+    materialDraftLinesForPo: materialDraftLinesForPo,
+    materialDraftEstimate: materialDraftEstimate,
+    materialTodayItems: materialTodayItems,
+    backfillMaterialDrafts: backfillMaterialDrafts,
+    isCleanDraft: isCleanDraft,
+    MATERIAL_AUTO_ACTOR: MATERIAL_AUTO_ACTOR,
     materialLinesForPo: materialLinesForPo,
     addBusinessDays: addBusinessDays,
+    openQuotes: openQuotes,
+    quotesOutTotals: quotesOutTotals,
+    nudgeQuote: nudgeQuote,
+    quoteNudgeText: quoteNudgeText,
+    QUOTE_NUDGE_TEMPLATES: QUOTE_NUDGE_TEMPLATES,
+    QUOTE_NUDGE_CADENCE: QUOTE_NUDGE_CADENCE,
     STAGE_RULE_KINDS: STAGE_RULE_KINDS,
     STAGE_RULE_KIND_LABEL: STAGE_RULE_KIND_LABEL,
     STAGE_RULE_SUGGESTIONS: STAGE_RULE_SUGGESTIONS,
@@ -11325,6 +11819,8 @@
     orderLabel: orderLabel,
     orderStuckItems: orderStuckItems,
     sweepOrderInvoiceTasks: sweepOrderInvoiceTasks,
+    closeStaleOrderTasks: closeStaleOrderTasks,
+    closeResolvedBankTasks: closeResolvedBankTasks,
     backfillOrders: backfillOrders,
     skuMovePrepare: skuMovePrepare,
     skuMoveRevert: skuMoveRevert,
@@ -11362,6 +11858,9 @@
     billingSummaryLines: billingSummaryLines,
     voidBillingEntry: voidBillingEntry,
     billingTotals: billingTotals,
+    receivables: receivables,
+    receivablesByCustomer: receivablesByCustomer,
+    receivablesTodayItems: receivablesTodayItems,
     billingEntriesFor: billingEntriesFor,
     billingAccounts: billingAccounts,
     billingRefUrl: billingRefUrl,

@@ -2373,6 +2373,11 @@ tr.row-archived td { color: var(--muted); }
 .page-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
 .page-head h2 { margin: 0; }
 .page-head .spacer, .bill-toolbar .spacer { flex: 1; }
+.owed-card { margin: 0 0 16px; }
+.owed-total strong { font-size: 2rem; }
+.owed-pill { padding: 6px 12px; border: 1px solid var(--border, #ccc); border-radius: 999px; font-size: 1rem; }
+.owed-pill.owed-old { border-color: #c0392b; }
+.owed-list .today-open { min-height: 48px; }
 .bill-totals, .bill-customer-block { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; margin: 6px 0 12px; }
 .bill-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; }
 .bill-accounts tr.clickable-row { cursor: pointer; }
@@ -3017,3 +3022,25 @@ body.floor-mode [data-sched-machine], body.floor-mode .sched-add { display: none
 .lbl-group-head { display: flex; gap: 8px; align-items: baseline; }
 .lbl-look { background: #fff1d6; color: #7a4b00; }
 .lbl-actions { margin-top: 6px; }
+
+/* Chase quotes (#190) */
+.arr-tile.arr-quotesout { border-color: var(--brand); }
+.qo-bar { display: flex; width: 100%; height: 8px; border-radius: 4px; overflow: hidden; background: var(--border); margin: 6px 0 2px; }
+.qo-seg { display: block; min-width: 0; }
+.qo-0-7 { background: #2e8b57; }
+.qo-8-21 { background: #d4a017; }
+.qo-22-45 { background: #e07b24; }
+.qo-45plus { background: #c0392b; }
+.chase-list { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.chase-row { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+.chase-row.chase-cold { border-style: dashed; }
+.chase-main { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.chase-co { font-size: 1.15rem; }
+.chase-amt { font-size: 1.3rem; font-weight: 700; }
+.chase-meta { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin: 4px 0 8px; color: var(--muted); }
+.chase-dots { display: inline-flex; gap: 4px; }
+.chase-dot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--muted); }
+.chase-dot.on { background: var(--brand); border-color: var(--brand); }
+.chase-due { color: #c0392b; font-weight: 600; }
+.chase-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.chase-actions button, .chase-actions a { min-height: 44px; }

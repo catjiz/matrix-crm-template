@@ -87,7 +87,7 @@ async function runNightlyReconcile(deps, opts) {
   const needsReview = run.needsReview + watch.failed;
   const summary = {
     date, ranAt: at, dryRun, checked: run.checked, autoFixed, needsReview, byRule: run.byRule, errors: run.errors.slice(0, 20),
-    watches: watch, bank: result.bank, digest: M.reconcileDigestText(autoFixed, needsReview),
+    watches: watch, bank: result.bank, closedOrderTasks: run.closedOrderTasks || 0, digest: M.reconcileDigestText(autoFixed, needsReview, run.closedOrderTasks || 0),
   };
   if (!dryRun) await db.collection(COLLECTION).doc(date).set(summary);
   return Object.assign({ ok: true }, summary, { events: run.events });
